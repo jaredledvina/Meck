@@ -69,15 +69,15 @@
 #if !defined(LILYGO_TECHO_LITE) && !defined(LILYGO_TECHO_CARD)
 #include "TextReaderScreen.h"
 #endif
-#ifdef MECK_CROSSPOINT_POC
+#ifdef MECK_CROSSPOINT_READER
 // First-level engine includes so the PlatformIO LDF (chain mode) registers the
 // vendored crosspoint libraries as dependencies of this source file; it does
-// not follow them reliably through CrosspointPocScreen.h.
+// not follow them reliably through CrosspointReaderScreen.h.
 #include <Epub.h>
 #include <GfxRenderer.h>
 #include <HalDisplay.h>
 #include <HalStorage.h>
-#include "CrosspointPocScreen.h"
+#include "CrosspointReaderScreen.h"
 #endif
 #include "SettingsScreen.h"
 #ifdef MECK_AUDIO_VARIANT
@@ -1583,8 +1583,9 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   ((ContactsScreen*)contacts_screen)->setDMUnreadPtr(_dmUnread);
 #if !defined(LILYGO_TECHO_LITE) && !defined(LILYGO_TECHO_CARD)
   text_reader = new TextReaderScreen(this, node_prefs);
-#ifdef MECK_CROSSPOINT_POC
-  crosspoint_poc = new CrosspointPocScreen([this]() { this->gotoHomeScreen(); });
+#ifdef MECK_CROSSPOINT_READER
+  crosspoint_reader = new CrosspointReaderScreen([this]() { this->gotoHomeScreen(); },
+                                                 [this]() { this->gotoTextReaderLegacy(); });
 #endif
   notes_screen = new NotesScreen(this, node_prefs);
 #else
@@ -3143,18 +3144,31 @@ void UITask::gotoContactsScreen() {
   _next_refresh = 100;
 }
 
-#ifdef MECK_CROSSPOINT_POC
-bool UITask::crosspointPocLandscape() const {
-  return crosspoint_poc && ((CrosspointPocScreen*)crosspoint_poc)->isLandscape();
+#ifdef MECK_CROSSPOINT_READER
+bool UITask::crosspointReaderWantsLegacyTxt() const {
+  return crosspoint_reader && ((CrosspointReaderScreen*)crosspoint_reader)->wantsLegacyTxt();
 }
 
-void UITask::gotoCrosspointPoc() {
-  if (!crosspoint_poc) return;
-  CrosspointPocScreen* poc = (CrosspointPocScreen*)crosspoint_poc;
+bool UITask::crosspointReaderLandscape() const {
+  return crosspoint_reader && ((CrosspointReaderScreen*)crosspoint_reader)->isLandscape();
+}
+
+bool UITask::crosspointReaderPicking() const {
+  return crosspoint_reader && ((CrosspointReaderScreen*)crosspoint_reader)->isPicking();
+}
+
+void UITask::gotoCrosspointReader() {
+  if (!crosspoint_reader) return;
+  CrosspointReaderScreen* reader = (CrosspointReaderScreen*)crosspoint_reader;
   if (_display != NULL) {
-    poc->enter(*_display);
+    reader->enter(*_display);
   }
-  setCurrScreen(crosspoint_poc);
+  if (reader->wantsLegacyTxt()) {
+    // Only .txt books on the card: the classic pager owns this visit.
+    gotoTextReaderLegacy();
+    return;
+  }
+  setCurrScreen(crosspoint_reader);
   if (_display != NULL && !_display->isOn()) {
     _display->turnOn();
   }
@@ -3164,12 +3178,17 @@ void UITask::gotoCrosspointPoc() {
 #endif
 
 void UITask::gotoTextReader() {
-#ifdef MECK_CROSSPOINT_POC
-  // PoC branch: the crosspoint engine replaces the old reader; every existing
-  // entry point (home tile, 'E' key, touch) lands here.
-  gotoCrosspointPoc();
-  return;
+#ifdef MECK_CROSSPOINT_READER
+  // The crosspoint engine replaces the old reader on this board; every existing
+  // entry point (home tile, 'E' key, touch) lands here. .txt books still route
+  // to the classic pager, via the picker's TXT row or the txt-only fallback.
+  gotoCrosspointReader();
+#else
+  gotoTextReaderLegacy();
 #endif
+}
+
+void UITask::gotoTextReaderLegacy() {
   if (!text_reader) return;  // Not available on this platform
 #if !defined(LILYGO_TECHO_LITE) && !defined(LILYGO_TECHO_CARD)
   TextReaderScreen* reader = (TextReaderScreen*)text_reader;

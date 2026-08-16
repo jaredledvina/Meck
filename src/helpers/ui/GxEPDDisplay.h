@@ -71,6 +71,7 @@ class GxEPDDisplay : public DisplayDriver {
   bool _init = false;
   bool _isOn = false;
   bool _darkMode = false;
+  bool _force_display_push = false;
   uint16_t _curr_color;
   FrameCRC32 display_crc;
   int last_display_crc_value = 0;
@@ -149,6 +150,10 @@ public:
   void drawRoundRectShadedRaw(int16_t x, int16_t y, int16_t w, int16_t h, int16_t r, uint8_t thickness, uint8_t shade, uint16_t color);
   // drawTextRaw plus frame-CRC tracking so changed text triggers a refresh
   void drawTextRawTracked(int16_t x, int16_t y, const char* text, uint16_t color);
+  // Full-frame 1bpp blit at physical resolution (MSB-first, set bit = white),
+  // both colors written, CRC-tracked by buffer content so endFrame() pushes
+  // exactly when the frame's pixels changed. invertInk swaps ink for dark mode.
+  void drawFrameRawTracked(const uint8_t* bits, bool invertInk);
   // Style-honouring raw text: Classic uses the built-in 5x7, Noto/Montserrat
   // use their 7pt faces. `yTop` is the top of the text box (custom GFX fonts
   // position by baseline internally; this compensates). CRC tracked.
@@ -156,8 +161,12 @@ public:
   void drawTextRawStyled(int16_t x, int16_t yTop, const char* text, uint16_t color);
 
   // Force endFrame() to push to display even if CRC unchanged
-  // (needed because drawPixelRaw bypasses CRC tracking)
-  void invalidateFrameCRC() { last_display_crc_value = 0; }
+  // (needed because drawPixelRaw bypasses CRC tracking).
+  // MECK-PORT: was `last_display_crc_value = 0` — but a frame drawn entirely
+  // through untracked raw calls also hashes to exactly 0 (empty tracker), so
+  // the compare matched and the push was silently skipped. A dedicated flag
+  // cannot collide with any real CRC value.
+  void invalidateFrameCRC() { _force_display_push = true; }
 };
 
 #endif // !LilyGo_T5S3_EPaper_Pro

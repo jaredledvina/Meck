@@ -1,0 +1,622 @@
+#pragma once
+
+// =============================================================================
+// CrosspointReaderScreen -- EPUB reader over the vendored CrossPoint engine
+// (lib/crosspoint), replacing TextReaderScreen on GDEQ031T10 boards behind
+// MECK_CROSSPOINT_READER. Real EPUB rendering at native 240x320: CSS subset,
+// embedded images, hyphenation, kerning/ligatures, chapter structure.
+//
+// Deferred-push display model: the engine lays out and draws pages into the
+// MeckHal HalDisplay's private 1-bpp framebuffer; render() blits that buffer
+// into Meck's GxEPD2 frame at raw (native) resolution, so UITask keeps owning
+// the panel refresh and mesh toasts still composite over book pages.
+//
+// Chapter pagination is incremental: poll() lays out a couple of pages per
+// loop tick, so the mesh loop keeps running while a chapter builds.
+//
+// A book list appears when /books holds more than one .epub. Position, font
+// size, and orientation persist across reboots (/books/.crosspoint/resume.bin).
+//
+// Keys: right/'n'/space = next page, left/'p' = previous page,
+//       ']' / '[' = next / previous chapter (spine item),
+//       'f' = cycle font size, 'r' = toggle sideways reading,
+//       'c' = rebuild this book's cache,
+//       'q' / Esc = book list (multiple books) or exit to home.
+// Touch: tap trailing two-thirds = next page, leading third = previous;
+//        swipes follow the reading direction.
+// =============================================================================
+
+#ifdef MECK_CROSSPOINT_READER
+
+#include <Epub.h>
+#include <Epub/Page.h>
+#include <Epub/ReaderRenderSpec.h>
+#include <Epub/Section.h>
+#include <FontCacheManager.h>
+#include <FontDecompressor.h>
+#include <GfxRenderer.h>
+#include <HalDisplay.h>
+#include <HalStorage.h>
+// NOTE: never include the vendored <Logging.h> here -- it #defines Serial to a
+// deprecation shim, which must not leak into Meck application code.
+#include <SD.h>
+#include <Epub/blocks/ImageBlock.h>
+#include <builtinFonts/notoserif_6_regular.h>
+#include <builtinFonts/notoserif_6_bold.h>
+#include <builtinFonts/notoserif_6_italic.h>
+#include <builtinFonts/notoserif_6_bolditalic.h>
+#include <builtinFonts/notoserif_7_regular.h>
+#include <builtinFonts/notoserif_7_bold.h>
+#include <builtinFonts/notoserif_7_italic.h>
+#include <builtinFonts/notoserif_7_bolditalic.h>
+#include <builtinFonts/notoserif_8_regular.h>
+#include <builtinFonts/notoserif_8_bold.h>
+#include <builtinFonts/notoserif_8_italic.h>
+#include <builtinFonts/notoserif_8_bolditalic.h>
+#include <builtinFonts/notoserif_9_regular.h>
+#include <builtinFonts/notoserif_9_bold.h>
+#include <builtinFonts/notoserif_9_italic.h>
+#include <builtinFonts/notoserif_9_bolditalic.h>
+#include <builtinFonts/notoserif_10_regular.h>
+#include <builtinFonts/notoserif_10_bold.h>
+#include <builtinFonts/notoserif_10_italic.h>
+#include <builtinFonts/notoserif_10_bolditalic.h>
+#include <builtinFonts/notoserif_12_regular.h>
+#include <builtinFonts/notoserif_12_bold.h>
+#include <builtinFonts/notoserif_12_italic.h>
+#include <builtinFonts/notoserif_12_bolditalic.h>
+#include <helpers/ui/UIScreen.h>
+#include <helpers/ui/GxEPDDisplay.h>
+
+#include <algorithm>
+#include <functional>
+#include <memory>
+#include <vector>
+
+#define CROSSPOINT_MARGIN 8
+
+static constexpr int CROSSPOINT_FONT_SIZES[] = {9, 10, 12, 8, 7, 6};  // 'f' cycle order; default 9pt
+static constexpr int CROSSPOINT_FONT_SIZE_COUNT = 6;
+
+class CrosspointReaderScreen : public UIScreen {
+  std::function<void()> _exitCb;
+  std::function<void()> _legacyTxtCb;  // jump to the classic TXT pager
+  GfxRenderer* _renderer = nullptr;
+  std::shared_ptr<Epub> _epub;
+  std::unique_ptr<Section> _section;
+  ReaderRenderSpec _spec;
+  int _spine = 0;
+  int _fontIdx = 0;
+  bool _landscape = false;
+  bool _ready = false;
+  bool _wantsLegacyTxt = false;
+  char _status[96] = "not initialized";
+
+  // Book picker: shown when /books holds more than one .epub (or after 'q'
+  // from a book with others available).
+  enum class Mode { PICKING, READING };
+  Mode _mode = Mode::PICKING;
+  static constexpr int CROSSPOINT_MAX_BOOKS = 200;
+  std::vector<String> _books;  // full paths under /books
+  int _cursor = 0;
+  char _pickerMsg[96] = "";  // last picker error, shown above the footer
+
+  static String bookLabel(const String& path) {
+    String s = path;
+    if (s.startsWith("/books/")) s = s.substring(7);
+    const int dot = s.lastIndexOf('.');
+    if (dot > 0) s = s.substring(0, dot);
+    return s;
+  }
+
+  int _txtCount = 0;  // .txt files seen in /books (served by the classic pager)
+
+  bool scanBooks() {
+    _books.clear();
+    _txtCount = 0;
+    File dir = SD.open("/books");
+    if (!dir || !dir.isDirectory()) {
+      snprintf(_status, sizeof(_status), "no /books folder on SD");
+      if (dir) dir.close();
+      return false;
+    }
+    for (File f = dir.openNextFile(); f && (int)_books.size() < CROSSPOINT_MAX_BOOKS; f = dir.openNextFile()) {
+      String n = f.name();
+      if (!f.isDirectory()) {
+        if (n.endsWith(".epub") || n.endsWith(".EPUB")) {
+          _books.push_back(String("/books/") + n);
+        } else if (n.endsWith(".txt") || n.endsWith(".TXT")) {
+          _txtCount++;
+        }
+      }
+      f.close();
+    }
+    dir.close();
+    std::sort(_books.begin(), _books.end(), [](const String& a, const String& b) { return a.compareTo(b) < 0; });
+    if (_books.empty() && _txtCount == 0) {
+      snprintf(_status, sizeof(_status), "no .epub or .txt in /books");
+      return false;
+    }
+    return true;
+  }
+
+  // The picker shows one synthetic trailing row for the classic TXT pager
+  // when the card carries .txt files.
+  bool hasTxtRow() const { return _txtCount > 0 && _legacyTxtCb != nullptr; }
+  int pickerRowCount() const { return (int)_books.size() + (hasTxtRow() ? 1 : 0); }
+
+  // Resume state persisted across reboots (position, size, orientation).
+  struct CrosspointResume {
+    uint32_t magic;
+    uint8_t version;
+    uint8_t fontIdx;
+    uint8_t landscape;
+    uint8_t pad;
+    int32_t spine;
+    int32_t page;
+    char bookPath[160];
+  };
+  static constexpr uint32_t CROSSPOINT_RESUME_MAGIC = 0x4D504F43;
+  static constexpr const char* CROSSPOINT_RESUME_PATH = "/books/.crosspoint/resume.bin";
+  static constexpr const char* CROSSPOINT_RESUME_TMP = "/books/.crosspoint/resume.tmp";
+
+  void saveResume() {
+    if (!_epub) return;
+    CrosspointResume r = {};
+    r.magic = CROSSPOINT_RESUME_MAGIC;
+    r.version = 1;
+    r.fontIdx = (uint8_t)_fontIdx;
+    r.landscape = _landscape ? 1 : 0;
+    r.spine = _spine;
+    r.page = _section ? _section->currentPage : 0;
+    strncpy(r.bookPath, _epub->getPath().c_str(), sizeof(r.bookPath) - 1);
+    // Write-then-rename so a brown-out mid-write can't truncate the only copy.
+    // FATFS rename fails when the destination exists, so the old record is
+    // removed first; loadResume() falls back to the tmp file to cover a power
+    // cut in the remove-to-rename window.
+    HalFile f;
+    if (Storage.openFileForWrite("CPR", CROSSPOINT_RESUME_TMP, f)) {
+      const bool ok = f.write(&r, sizeof(r)) == sizeof(r);
+      f.close();
+      if (ok) {
+        if (!Storage.rename(CROSSPOINT_RESUME_TMP, CROSSPOINT_RESUME_PATH)) {
+          Storage.remove(CROSSPOINT_RESUME_PATH);
+          if (!Storage.rename(CROSSPOINT_RESUME_TMP, CROSSPOINT_RESUME_PATH)) {
+            Serial.println("[CPR] resume record rename failed");
+          }
+        }
+      }
+    }
+  }
+
+  // Position writes are debounced: navigation marks the record dirty and
+  // poll() flushes it once the reader has been idle briefly and no section
+  // build is running (a mid-build save would persist a page number clamped to
+  // the build watermark instead of the real target).
+  bool _resumeDirty = false;
+  unsigned long _lastNavMs = 0;
+  void markNav() {
+    _resumeDirty = true;
+    _lastNavMs = millis();
+  }
+  void flushResume() {
+    if (!_resumeDirty) return;
+    saveResume();
+    _resumeDirty = false;
+  }
+
+  // Returns true and fills `r` when a valid resume record exists, regardless
+  // of which book it names. The tmp file covers a power cut between
+  // saveResume's remove and rename.
+  bool loadResumeRecord(CrosspointResume& r) {
+    for (const char* path : {CROSSPOINT_RESUME_PATH, CROSSPOINT_RESUME_TMP}) {
+      if (!Storage.exists(path)) continue;
+      HalFile f;
+      if (!Storage.openFileForRead("CPR", path, f)) continue;
+      const int got = f.read(&r, sizeof(r));
+      f.close();
+      if (got == (int)sizeof(r) && r.magic == CROSSPOINT_RESUME_MAGIC && r.version == 1 && r.spine >= 0 &&
+          r.spine < 32767 && r.page >= 0 && r.page < 65535) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Paths compare over the stored (possibly truncated) length so books with
+  // very long filenames still match their own record.
+  static bool resumeMatches(const CrosspointResume& r, const char* bookPath) {
+    return strncmp(r.bookPath, bookPath, sizeof(r.bookPath) - 1) == 0;
+  }
+
+  bool loadResume(const char* bookPath, CrosspointResume& r) {
+    return loadResumeRecord(r) && resumeMatches(r, bookPath);
+  }
+
+  // Orientation + viewport in one place. On the native-portrait GDEQ031T10,
+  // the engine's LandscapeCounterClockwise is the identity (logical 240x320)
+  // and Portrait applies a 90-degree rotation (logical 320x240) -- the enum
+  // names assume the native-landscape Xteink panels. The blit is unaffected:
+  // the engine framebuffer stays in physical panel space either way.
+  void applySpecGeometry() {
+    _renderer->setOrientation(_landscape ? GfxRenderer::Portrait : GfxRenderer::LandscapeCounterClockwise);
+    _spec.fontId = CROSSPOINT_FONT_SIZES[_fontIdx];
+    const int footerH = _renderer->getLineHeight(6) + 2;
+    _spec.viewportWidth = _renderer->getScreenWidth() - 2 * CROSSPOINT_MARGIN;
+    _spec.viewportHeight = _renderer->getScreenHeight() - 2 * CROSSPOINT_MARGIN - footerH;
+  }
+
+  void initEngineOnce() {
+    if (_renderer) return;
+    Storage.begin();
+    HalDisplay& hal = crosspointHalDisplay();
+    hal.begin();
+    _renderer = new GfxRenderer(hal);
+    _renderer->begin();
+    // GDEQ031T10 is native-portrait; LandscapeCounterClockwise is the identity
+    // transform => logical 240x320 portrait. (The enum names assume the
+    // native-landscape Xteink panels the engine grew up on.)
+    // The built-in Noto fonts are DEFLATE-compressed; glyph draws go through
+    // FontCacheManager -> FontDecompressor (mirrors crosspoint src/main.cpp:311-315).
+    // Without this wiring every glyph returns null and pages render blank.
+    static FontDecompressor readerFontDecompressor;
+    static FontCacheManager readerFontCacheManager(_renderer->getFontMap(), _renderer->getSdCardFonts());
+    if (!readerFontDecompressor.init()) {
+      snprintf(_status, sizeof(_status), "font decompressor init failed");
+    }
+    readerFontCacheManager.setFontDecompressor(&readerFontDecompressor);
+    _renderer->setFontCacheManager(&readerFontCacheManager);
+    // Reader size ramp: NotoSerif regenerated at 8/9/10pt for this 129-PPI
+    // panel (stock crosspoint fonts start at 12pt, baked for ~220-PPI glass).
+    // Font id == point size; 'f' cycles through CROSSPOINT_FONT_SIZES.
+#define CROSSPOINT_REG_FAMILY(sz)                                                             \
+    {                                                                                  \
+      static EpdFont reg(&notoserif_##sz##_regular);                                   \
+      static EpdFont bold(&notoserif_##sz##_bold);                                     \
+      static EpdFont italic(&notoserif_##sz##_italic);                                 \
+      static EpdFont boldItalic(&notoserif_##sz##_bolditalic);                         \
+      static EpdFontFamily family(&reg, &bold, &italic, &boldItalic);                  \
+      _renderer->insertFont(sz, family);                                               \
+    }
+    CROSSPOINT_REG_FAMILY(6)
+    CROSSPOINT_REG_FAMILY(7)
+    CROSSPOINT_REG_FAMILY(8)
+    CROSSPOINT_REG_FAMILY(9)
+    CROSSPOINT_REG_FAMILY(10)
+    CROSSPOINT_REG_FAMILY(12)
+#undef CROSSPOINT_REG_FAMILY
+    applySpecGeometry();
+    _spec.hyphenationEnabled = true;
+    _spec.embeddedStyle = true;
+  }
+
+  bool openBookAt(int idx) {
+    if (idx < 0 || idx >= (int)_books.size()) return false;
+    flushResume();  // persist the outgoing book's position before switching
+    ImageBlock::setExtractor(nullptr, nullptr);  // never leave a stale Epub* behind
+    const String& path = _books[idx];
+    _cursor = idx;
+    _section.reset();
+    Storage.ensureDirectoryExists("/books/.crosspoint");
+    _epub = std::make_shared<Epub>(std::string(path.c_str()), std::string("/books/.crosspoint"));
+    if (!_epub->load(true)) {
+      snprintf(_status, sizeof(_status), "epub load failed: %s", path.c_str());
+      _epub.reset();
+      return false;
+    }
+    // Images are lazily pulled from the zip on first visit to their page;
+    // without this extractor callback every image renders as an empty
+    // placeholder frame (mirrors EpubReaderActivity.cpp:186-189).
+    ImageBlock::clearSessionRenderFailures();
+    ImageBlock::setExtractor(_epub.get(), [](void* ctx, const char* src, const char* dest) {
+      return static_cast<Epub*>(ctx)->extractItemToFile(src, dest);
+    });
+    // Resume where the last session left off (same book only).
+    CrosspointResume r;
+    if (loadResume(path.c_str(), r)) {
+      _fontIdx = r.fontIdx < CROSSPOINT_FONT_SIZE_COUNT ? r.fontIdx : 0;
+      _landscape = r.landscape != 0;
+      applySpecGeometry();
+      if (openSpine(r.spine, r.page)) {
+        _mode = Mode::READING;
+        return true;
+      }
+      // fall through to the book's start if the saved spine is gone
+    }
+    const int start = _epub->getSpineIndexForTextReference();
+    if (!openSpine(start >= 0 ? start : 0, 0)) return false;
+    _mode = Mode::READING;
+    return true;
+  }
+
+  bool openSpine(int idx, int page) {
+    if (!_epub || idx < 0 || idx >= _epub->getSpineItemsCount()) return false;
+    _spine = idx;
+    _section.reset(new Section(_epub, idx, *_renderer));
+    if (!_section->loadSectionFile(_spec)) {
+      if (!_section->startBuild(_spec)) {
+        snprintf(_status, sizeof(_status), "section build failed (spine %d)", idx);
+        _section.reset();
+        return false;
+      }
+    } else if (_section->isPartial()) {
+      // A partial file (build suspended by a previous session or a chapter
+      // switch) loads with isBuilding()==false and pageCount at the suspend
+      // watermark. Resume the build so the rest of the chapter lays out and
+      // the render clamp keeps deferring to the real page count.
+      _section->startBuild(_spec);
+    }
+    _section->currentPage = page;
+    return true;
+  }
+
+  // Book list: engine-rendered rows, '>' cursor, '*' on the last-read book.
+  // Always drawn in portrait (the picker predates any book's orientation).
+  int renderPicker(GxEPDDisplay& gx) {
+    _renderer->setOrientation(GfxRenderer::LandscapeCounterClockwise);
+    _renderer->clearScreen();
+    _renderer->drawText(10, CROSSPOINT_MARGIN, CROSSPOINT_MARGIN, "Books", true, EpdFontFamily::BOLD);
+    const int rowH = _renderer->getLineHeight(9) + 4;
+    const int listTop = CROSSPOINT_MARGIN + _renderer->getLineHeight(10) + 6;
+    const int maxRows = (320 - listTop - 34) / rowH;
+    const int first = (_cursor >= maxRows) ? _cursor - maxRows + 1 : 0;
+    // One resume read per render (not per row): only the record's book gets a
+    // '*', so read the record once and match paths in memory.
+    CrosspointResume r;
+    int lastReadIdx = -1;
+    if (loadResumeRecord(r)) {
+      for (int i = 0; i < (int)_books.size(); i++) {
+        if (resumeMatches(r, _books[i].c_str())) {
+          lastReadIdx = i;
+          break;
+        }
+      }
+    }
+    for (int i = first; i < pickerRowCount() && i - first < maxRows; i++) {
+      const int y = listTop + (i - first) * rowH;
+      String label;
+      if (i < (int)_books.size()) {
+        label = bookLabel(_books[i]);
+        if (i == lastReadIdx) label = label + " *";
+      } else {
+        label = "TXT files (classic reader)";
+      }
+      if (i == _cursor) _renderer->drawText(9, CROSSPOINT_MARGIN, y, ">", true, EpdFontFamily::BOLD);
+      _renderer->drawText(9, CROSSPOINT_MARGIN + 12, y, label.c_str(), true,
+                          i == _cursor ? EpdFontFamily::BOLD : EpdFontFamily::REGULAR);
+    }
+    if (_pickerMsg[0]) {
+      _renderer->drawText(6, CROSSPOINT_MARGIN, 320 - 2 * (_renderer->getLineHeight(6) + 1), _pickerMsg, true);
+    }
+    char footer[48];
+    snprintf(footer, sizeof(footer), "%d/%d  enter=open q=exit", _cursor + 1, (int)_books.size());
+    _renderer->drawText(6, CROSSPOINT_MARGIN, 320 - _renderer->getLineHeight(6) - 1, footer, true);
+    blit(gx);  // content-tracked: pushes whenever the list pixels change
+    // Restore the reading orientation for when a book opens.
+    applySpecGeometry();
+    return 60000;
+  }
+
+  void blit(GxEPDDisplay& gx) {
+    HalDisplay& hal = crosspointHalDisplay();
+    const uint8_t* fb = hal.getFrameBuffer();
+    if (!fb) return;
+    // Engine framebuffer: 1bpp MSB-first, set bit = white (GxEPD2 convention).
+    // The tracked blit hashes the buffer into the frame CRC, so endFrame()
+    // pushes to the panel exactly when the page's pixels changed — including
+    // a mid-build tick where the page appears under an unchanged footer.
+    // Dark mode inverts ink at the blit (the engine lays out black-on-white).
+    gx.drawFrameRawTracked(fb, gx.isDarkMode());
+    hal.clearDirty();
+  }
+
+public:
+  CrosspointReaderScreen(std::function<void()> exitCb, std::function<void()> legacyTxtCb)
+      : _exitCb(std::move(exitCb)), _legacyTxtCb(std::move(legacyTxtCb)) {}
+
+  bool isLandscape() const { return _landscape; }
+  bool isPicking() const { return _ready && _mode == Mode::PICKING; }
+  // Set when enter() finds only .txt books: the caller should route to the
+  // classic TXT pager instead of showing this screen.
+  bool wantsLegacyTxt() const { return _wantsLegacyTxt; }
+
+  void enter(DisplayDriver& d) {
+    (void)d;
+    initEngineOnce();
+    _wantsLegacyTxt = false;
+    if (_ready) {
+      // Keep the open book's in-session state, but refresh the list when the
+      // picker is what the user will see (the card may have changed).
+      if (_mode == Mode::PICKING) {
+        scanBooks();
+        if (_cursor >= (int)_books.size()) _cursor = 0;
+      }
+      return;
+    }
+    if (!scanBooks()) return;
+    if (_books.empty()) {
+      // Only .txt books on the card: hand the whole visit to the classic
+      // pager (the caller checks wantsLegacyTxt() right after enter()).
+      _wantsLegacyTxt = hasTxtRow();
+      return;
+    }
+    _ready = true;
+    // Straight back into the last-read book when it still exists; otherwise a
+    // lone book opens directly and anything more shows the picker.
+    CrosspointResume r;
+    if (loadResumeRecord(r)) {
+      for (int i = 0; i < (int)_books.size(); i++) {
+        if (resumeMatches(r, _books[i].c_str())) {
+          if (openBookAt(i)) return;
+          break;
+        }
+      }
+    }
+    if (pickerRowCount() == 1) {
+      openBookAt(0);
+    } else {
+      _mode = Mode::PICKING;
+      _cursor = 0;
+    }
+  }
+
+  void poll() override {
+    // Advance an in-progress chapter build a little every loop tick. Pure
+    // CPU+SD work, no display involvement -- the mesh loop runs between ticks
+    // and renders stay on their own (slower) cadence.
+    if (_ready && _section && _section->isBuilding() && !_section->isBuildComplete()) {
+      _section->buildSomeMore(2);
+    }
+    if (_resumeDirty && millis() - _lastNavMs > 1500 && (!_section || !_section->isBuilding())) {
+      flushResume();
+    }
+  }
+
+  int render(DisplayDriver& d) override {
+    GxEPDDisplay& gx = static_cast<GxEPDDisplay&>(d);
+    if (_ready && _mode == Mode::PICKING) return renderPicker(gx);
+    if (!_ready || !_section) {
+      // Tracked raw text: feeds the frame CRC so endFrame() actually pushes.
+      // An all-raw frame otherwise computes CRC 0, which equals the
+      // invalidateFrameCRC() sentinel, and the panel never refreshes.
+      gx.drawTextRawTracked(4, 20, "Crosspoint reader:", gx.rawFgColor());
+      gx.drawTextRawTracked(4, 34, _status, gx.rawFgColor());
+      return 60000;
+    }
+    // Clamp only once layout is settled: while an incremental build is running,
+    // pageCount is a moving watermark, and clamping a resumed position against
+    // it would drag the reader (and the next resume save) to the wrong page.
+    // Until the build reaches the target, loadPage returns null and the page
+    // area stays blank behind the "..." footer.
+    if (!_section->isBuilding() && _section->pageCount > 0 && _section->currentPage >= _section->pageCount) {
+      _section->currentPage = _section->pageCount - 1;
+    }
+    _renderer->clearScreen();
+    std::unique_ptr<Page> page = _section->pageCount > 0 ? _section->loadPage(_section->currentPage) : nullptr;
+    if (page) {
+      page->render(*_renderer, _spec.fontId, CROSSPOINT_MARGIN, CROSSPOINT_MARGIN);
+    }
+    char footer[64];
+    snprintf(footer, sizeof(footer), "%d/%u  ch %d/%d  %dpt%s", _section->currentPage + 1,
+             (unsigned)_section->estimatedTotalPages(), _spine + 1,
+             _epub ? _epub->getSpineItemsCount() : 0, CROSSPOINT_FONT_SIZES[_fontIdx],
+             _section->isBuilding() ? " ..." : "");
+    // Footer via the engine (orientation-aware; 6pt line fits the reserved
+    // strip below the viewport in both portrait and landscape).
+    _renderer->drawText(6, CROSSPOINT_MARGIN, _renderer->getScreenHeight() - _renderer->getLineHeight(6) - 1, footer, true);
+    blit(gx);
+    // Fast cadence only while a build is actually running (isBuildComplete is
+    // never set for cache-served sections; keying on it would re-render a
+    // cached page every 1.5s forever).
+    return _section->isBuilding() ? 1500 : 60000;
+  }
+
+  bool handleInput(char c) override { return handleInputInner(c); }
+
+private:
+  bool handleInputInner(char c) {
+    if (_ready && _mode == Mode::PICKING) {
+      if (c == KEY_CANCEL || c == 'q') {
+        if (_exitCb) _exitCb();
+        return true;
+      }
+      if ((c == KEY_UP || c == 'w') && _cursor > 0) {
+        _cursor--;
+        _pickerMsg[0] = '\0';
+        return true;
+      }
+      if ((c == KEY_DOWN || c == 's') && _cursor + 1 < pickerRowCount()) {
+        _cursor++;
+        _pickerMsg[0] = '\0';
+        return true;
+      }
+      if (c == KEY_ENTER || c == KEY_SELECT || c == KEY_RIGHT) {
+        if (_cursor >= (int)_books.size()) {
+          if (_legacyTxtCb) _legacyTxtCb();  // synthetic TXT row
+        } else if (openBookAt(_cursor)) {
+          _pickerMsg[0] = '\0';
+          markNav();  // the opened book becomes the last-read record
+        } else {
+          snprintf(_pickerMsg, sizeof(_pickerMsg), "open failed: %s", bookLabel(_books[_cursor]).c_str());
+        }
+        return true;
+      }
+      return false;
+    }
+    if (c == KEY_CANCEL || c == 'q') {
+      flushResume();  // persist position before leaving the book
+      // With more than one list entry on the card, 'q' backs out to the list.
+      if (_ready && pickerRowCount() > 1) {
+        _mode = Mode::PICKING;
+        return true;
+      }
+      if (_exitCb) _exitCb();
+      return true;
+    }
+    if (!_ready || !_section) return false;
+    if (c == KEY_RIGHT || c == KEY_NEXT || c == 'n' || c == ' ') {
+      if (_section->currentPage + 1 < _section->pageCount) {
+        _section->currentPage++;
+        markNav();
+      } else if (!_section->isBuilding() && openSpine(_spine + 1, 0)) {
+        // Advance to the next chapter only once this section's layout is
+        // settled. isBuilding() (not isBuildComplete()) is the right gate: a
+        // section served from cache never runs a build, so its "complete"
+        // flag stays false forever.
+        markNav();
+      }
+      return true;
+    }
+    if (c == KEY_LEFT || c == KEY_PREV || c == 'p') {
+      if (_section->currentPage > 0) {
+        _section->currentPage--;
+        markNav();
+      } else if (_spine > 0 && openSpine(_spine - 1, 0)) {
+        markNav();
+      }
+      return true;
+    }
+    if (c == 'r') {
+      // Toggle sideways (landscape) reading. Viewport swap changes the spec,
+      // which invalidates the section cache and relayouts naturally.
+      _landscape = !_landscape;
+      applySpecGeometry();
+      openSpine(_spine, 0);
+      markNav();
+      return true;
+    }
+    if (c == 'f') {
+      // Cycle reader font size. The section cache is keyed on every spec
+      // field, so the size change forces a natural relayout/rebuild.
+      _fontIdx = (_fontIdx + 1) % CROSSPOINT_FONT_SIZE_COUNT;
+      applySpecGeometry();
+      openSpine(_spine, 0);
+      markNav();
+      return true;
+    }
+    if (c == 'c') {
+      // Discard this book's section/image caches and rebuild from the EPUB
+      // (recovery path for caches written by interrupted sessions).
+      if (_epub) {
+        const int spine = _spine;
+        _section.reset();
+        _epub->clearCache();
+        _epub->setupCacheDir();
+        openSpine(spine, 0);
+        markNav();
+      }
+      return true;
+    }
+    if (c == ']') {
+      if (openSpine(_spine + 1, 0)) markNav();
+      return true;
+    }
+    if (c == '[') {
+      if (openSpine(_spine - 1, 0)) markNav();
+      return true;
+    }
+    return false;
+  }
+};
+
+#endif  // MECK_CROSSPOINT_READER

@@ -361,6 +361,21 @@ void ImageBlock::render(GfxRenderer& renderer, const int x, const int y) {
     return;  // Successfully rendered from cache
   }
 
+  // MECK-PORT: a zero-byte extract (from an interrupted earlier session) must
+  // not satisfy the exists() check below, or the image never heals — remove it
+  // so the lazy extraction retries.
+  if (!srcPath.empty() && extractFn && Storage.exists(imagePath.c_str())) {
+    HalFile probe;
+    if (Storage.openFileForRead("IMG", imagePath, probe)) {
+      const bool empty = probe.size() == 0;
+      probe.close();
+      if (empty) {
+        LOG_ERR("IMG", "Removing empty extract for retry: %s", imagePath.c_str());
+        Storage.remove(imagePath.c_str());
+      }
+    }
+  }
+
   // The build only header-probed the image for dimensions; pull the actual
   // file out of the book now, on first visit to the page.
   if (!srcPath.empty() && extractFn && !Storage.exists(imagePath.c_str())) {

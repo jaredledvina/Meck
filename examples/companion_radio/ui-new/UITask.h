@@ -86,8 +86,8 @@ class UITask : public AbstractUITask {
   UIScreen* channel_picker_screen;  // Channel picker (bubble/list view)
   UIScreen* contacts_screen; // Contacts list screen
   UIScreen* text_reader;     // *** NEW: Text reader screen ***
-#ifdef MECK_CROSSPOINT_POC
-  UIScreen* crosspoint_poc = nullptr;  // Crosspoint engine PoC reader
+#ifdef MECK_CROSSPOINT_READER
+  UIScreen* crosspoint_reader = nullptr;  // Crosspoint engine reader
 #endif
   UIScreen* notes_screen;    // Notes editor screen
   UIScreen* settings_screen; // Settings/onboarding screen
@@ -195,10 +195,13 @@ public:
   void gotoDMTab();          // Navigate directly to DM tab on channel screen
   void gotoDMConversation(const char* contactName, int contactIdx = -1, uint8_t perms = 0);
   void gotoContactsScreen(); // Navigate to contacts list
-  void gotoTextReader();     // *** NEW: Navigate to text reader ***
-#ifdef MECK_CROSSPOINT_POC
-  void gotoCrosspointPoc();  // Crosspoint engine PoC reader
-  bool crosspointPocLandscape() const;  // sideways-reading state, for touch mapping
+  void gotoTextReader();       // Reader entry point (crosspoint engine when enabled)
+  void gotoTextReaderLegacy(); // Classic TXT pager (TextReaderScreen), always direct
+#ifdef MECK_CROSSPOINT_READER
+  void gotoCrosspointReader();  // Crosspoint engine reader
+  bool crosspointReaderWantsLegacyTxt() const;  // txt-only card detected on enter
+  bool crosspointReaderLandscape() const;  // sideways-reading state, for touch mapping
+  bool crosspointReaderPicking() const;    // book-picker state, for touch mapping
 #endif
   void gotoNotesScreen();    // Navigate to notes editor
   void gotoSettingsScreen(); // Navigate to settings
@@ -259,8 +262,8 @@ public:
   bool isOnChannelPickerScreen() const { return curr == channel_picker_screen; }
   bool isOnContactsScreen() const { return curr == contacts_screen; }
   bool isOnTextReader() const { return curr == text_reader; }  // *** NEW ***
-#ifdef MECK_CROSSPOINT_POC
-  bool isOnCrosspointPoc() const { return crosspoint_poc && curr == crosspoint_poc; }
+#ifdef MECK_CROSSPOINT_READER
+  bool isOnCrosspointReader() const { return crosspoint_reader && curr == crosspoint_reader; }
 #endif
   bool isOnHomeScreen() const { return curr == home; }
   bool isHomeShowingTiles() const { return _homeShowingTiles; }

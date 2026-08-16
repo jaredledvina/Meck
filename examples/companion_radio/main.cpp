@@ -1277,13 +1277,16 @@ static void lastHeardToggleContact() {
       return 0;
     }
 
-#ifdef MECK_CROSSPOINT_POC
-    // Crosspoint PoC reader: full-screen page view. Tap the leading third of
+#ifdef MECK_CROSSPOINT_READER
+    // Crosspoint reader: full-screen page view. Tap the leading third of
     // the reading direction = previous page, anywhere else = next page. In
     // landscape (engine Portrait rotation) the reading x-axis runs along the
     // panel's physical y-axis.
-    if (ui_task.isOnCrosspointPoc()) {
-      if (ui_task.crosspointPocLandscape()) {
+    if (ui_task.isOnCrosspointReader()) {
+      if (ui_task.crosspointReaderPicking()) {
+        return '\r';  // tap opens the selected book (swipe moves the cursor)
+      }
+      if (ui_task.crosspointReaderLandscape()) {
         return (y < 107) ? 'p' : 'n';
       }
       return (x < 80) ? 'p' : 'n';
@@ -1657,11 +1660,16 @@ static void lastHeardToggleContact() {
   static char mapTouchSwipe(int16_t dx, int16_t dy) {
     bool horizontal = abs(dx) > abs(dy);
 
-#ifdef MECK_CROSSPOINT_POC
-    // Crosspoint PoC reader: swipe against reading direction = next page. In
+#ifdef MECK_CROSSPOINT_READER
+    // Crosspoint reader: swipe against reading direction = next page. In
     // landscape the reading axis is the panel's physical y-axis.
-    if (ui_task.isOnCrosspointPoc()) {
-      if (ui_task.crosspointPocLandscape()) {
+    if (ui_task.isOnCrosspointReader()) {
+      if (ui_task.crosspointReaderPicking()) {
+        // Vertical swipe scrolls the book list (content follows the finger).
+        if (!horizontal) return (dy < 0) ? 's' : 'w';
+        return 0;
+      }
+      if (ui_task.crosspointReaderLandscape()) {
         if (!horizontal) return (dy < 0) ? 'n' : 'p';
         return 0;
       }
@@ -4721,12 +4729,12 @@ void handleKeyboardInput() {
   }
   #endif // MECK_AUDIO_VARIANT
 
-#ifdef MECK_CROSSPOINT_POC
-  // *** CROSSPOINT POC READER MODE ***
-  // Bypass the global letter shortcuts (c=contacts etc.) while the PoC reader
+#ifdef MECK_CROSSPOINT_READER
+  // *** CROSSPOINT READER MODE ***
+  // Bypass the global letter shortcuts (c=contacts etc.) while the crosspoint reader
   // is the current screen; it consumes navigation keys and exits itself on
   // q/Esc via its exit callback.
-  if (ui_task.isOnCrosspointPoc()) {
+  if (ui_task.isOnCrosspointReader()) {
     ui_task.injectKey(key);
     return;
   }

@@ -36,3 +36,8 @@ Engine build flags carried in variants/lilygo_tdeck_pro/platformio.ini:
 MeckHal/ is Meck-original replacement code (not vendored): HalDisplay over a
 plain 1bpp framebuffer blitted through Meck's GxEPD2 pipeline, HalStorage over
 Arduino SD.h, BoardConfig/HalGPIO stubs, fontIds.h copied from crosspoint src/.
+
+Caution for Meck code: never include the vendored Logging/Logging.h from
+application sources -- it ends with `#define Serial MySerialImpl::instance`
+(crosspoint's raw-Serial deprecation shim), which silently rewrites every
+subsequent `Serial` reference in the including translation unit.
