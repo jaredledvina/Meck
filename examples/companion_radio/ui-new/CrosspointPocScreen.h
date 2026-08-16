@@ -25,6 +25,8 @@
 #include <Epub/Page.h>
 #include <Epub/ReaderRenderSpec.h>
 #include <Epub/Section.h>
+#include <FontCacheManager.h>
+#include <FontDecompressor.h>
 #include <GfxRenderer.h>
 #include <HalDisplay.h>
 #include <HalStorage.h>
@@ -64,6 +66,16 @@ class CrosspointPocScreen : public UIScreen {
     // transform => logical 240x320 portrait. (The enum names assume the
     // native-landscape Xteink panels the engine grew up on.)
     _renderer->setOrientation(GfxRenderer::LandscapeCounterClockwise);
+    // The built-in Noto fonts are DEFLATE-compressed; glyph draws go through
+    // FontCacheManager -> FontDecompressor (mirrors crosspoint src/main.cpp:311-315).
+    // Without this wiring every glyph returns null and pages render blank.
+    static FontDecompressor pocFontDecompressor;
+    static FontCacheManager pocFontCacheManager(_renderer->getFontMap(), _renderer->getSdCardFonts());
+    if (!pocFontDecompressor.init()) {
+      snprintf(_status, sizeof(_status), "font decompressor init failed");
+    }
+    pocFontCacheManager.setFontDecompressor(&pocFontDecompressor);
+    _renderer->setFontCacheManager(&pocFontCacheManager);
     static EpdFont pocRegular(&notoserif_12_regular);
     static EpdFont pocBold(&notoserif_12_bold);
     static EpdFont pocItalic(&notoserif_12_italic);
@@ -199,6 +211,18 @@ public:
         _section->currentPage--;
       } else if (_spine > 0) {
         openSpine(_spine - 1, 0);
+      }
+      return true;
+    }
+    if (c == 'c') {
+      // Debug: discard this book's section/image caches and rebuild from the
+      // EPUB (covers caches written by earlier broken sessions).
+      if (_epub) {
+        const int spine = _spine;
+        _section.reset();
+        _epub->clearCache();
+        _epub->setupCacheDir();
+        openSpine(spine, 0);
       }
       return true;
     }

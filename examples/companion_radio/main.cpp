@@ -1277,6 +1277,14 @@ static void lastHeardToggleContact() {
       return 0;
     }
 
+#ifdef MECK_CROSSPOINT_POC
+    // Crosspoint PoC reader: full-screen page view. Tap left third = previous
+    // page, anywhere else = next page (screen handles 'p'/'n').
+    if (ui_task.isOnCrosspointPoc()) {
+      return (x < 80) ? 'p' : 'n';
+    }
+#endif
+
     // --- Status bar tap (top ~18 virtual units) → go home from any non-home screen ---
     // Exception: text reader reading mode uses full screen for content (no header)
     if (vy < 18 && !ui_task.isOnHomeScreen()) {
@@ -1643,6 +1651,14 @@ static void lastHeardToggleContact() {
   // Map a swipe direction to a key
   static char mapTouchSwipe(int16_t dx, int16_t dy) {
     bool horizontal = abs(dx) > abs(dy);
+
+#ifdef MECK_CROSSPOINT_POC
+    // Crosspoint PoC reader: swipe left = next page, swipe right = previous.
+    if (ui_task.isOnCrosspointPoc()) {
+      if (horizontal) return (dx < 0) ? 'n' : 'p';
+      return 0;
+    }
+#endif
 
     // SMS screen: dedicated touch handler covers all interaction
     #ifdef HAS_4G_MODEM

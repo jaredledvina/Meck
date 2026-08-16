@@ -258,6 +258,9 @@ public:
   bool isOnChannelPickerScreen() const { return curr == channel_picker_screen; }
   bool isOnContactsScreen() const { return curr == contacts_screen; }
   bool isOnTextReader() const { return curr == text_reader; }  // *** NEW ***
+#ifdef MECK_CROSSPOINT_POC
+  bool isOnCrosspointPoc() const { return crosspoint_poc && curr == crosspoint_poc; }
+#endif
   bool isOnHomeScreen() const { return curr == home; }
   bool isHomeShowingTiles() const { return _homeShowingTiles; }
   void setHomeShowingTiles(bool v) { _homeShowingTiles = v; }
