@@ -31,11 +31,22 @@
 #include <HalDisplay.h>
 #include <HalStorage.h>
 #include <SD.h>
+#include <builtinFonts/notoserif_8_regular.h>
+#include <builtinFonts/notoserif_8_bold.h>
+#include <builtinFonts/notoserif_8_italic.h>
+#include <builtinFonts/notoserif_8_bolditalic.h>
+#include <builtinFonts/notoserif_9_regular.h>
+#include <builtinFonts/notoserif_9_bold.h>
+#include <builtinFonts/notoserif_9_italic.h>
+#include <builtinFonts/notoserif_9_bolditalic.h>
+#include <builtinFonts/notoserif_10_regular.h>
+#include <builtinFonts/notoserif_10_bold.h>
+#include <builtinFonts/notoserif_10_italic.h>
+#include <builtinFonts/notoserif_10_bolditalic.h>
 #include <builtinFonts/notoserif_12_regular.h>
 #include <builtinFonts/notoserif_12_bold.h>
 #include <builtinFonts/notoserif_12_italic.h>
 #include <builtinFonts/notoserif_12_bolditalic.h>
-#include <fontIds.h>
 #include <helpers/ui/UIScreen.h>
 #include <helpers/ui/GxEPDDisplay.h>
 
@@ -45,6 +56,9 @@
 #define POC_MARGIN   8
 #define POC_FOOTER_H 14
 
+static constexpr int POC_FONT_SIZES[] = {9, 10, 12, 8};  // 'f' cycle order; default 9pt
+static constexpr int POC_FONT_SIZE_COUNT = 4;
+
 class CrosspointPocScreen : public UIScreen {
   std::function<void()> _exitCb;
   GfxRenderer* _renderer = nullptr;
@@ -52,6 +66,7 @@ class CrosspointPocScreen : public UIScreen {
   std::unique_ptr<Section> _section;
   ReaderRenderSpec _spec;
   int _spine = 0;
+  int _fontIdx = 0;
   bool _ready = false;
   char _status[96] = "not initialized";
 
@@ -76,13 +91,24 @@ class CrosspointPocScreen : public UIScreen {
     }
     pocFontCacheManager.setFontDecompressor(&pocFontDecompressor);
     _renderer->setFontCacheManager(&pocFontCacheManager);
-    static EpdFont pocRegular(&notoserif_12_regular);
-    static EpdFont pocBold(&notoserif_12_bold);
-    static EpdFont pocItalic(&notoserif_12_italic);
-    static EpdFont pocBoldItalic(&notoserif_12_bolditalic);
-    static EpdFontFamily pocFamily(&pocRegular, &pocBold, &pocItalic, &pocBoldItalic);
-    _renderer->insertFont(NOTOSERIF_12_FONT_ID, pocFamily);
-    _spec.fontId = NOTOSERIF_12_FONT_ID;
+    // Reader size ramp: NotoSerif regenerated at 8/9/10pt for this 129-PPI
+    // panel (stock crosspoint fonts start at 12pt, baked for ~220-PPI glass).
+    // Font id == point size; 'f' cycles through POC_FONT_SIZES.
+#define POC_REG_FAMILY(sz)                                                             \
+    {                                                                                  \
+      static EpdFont reg(&notoserif_##sz##_regular);                                   \
+      static EpdFont bold(&notoserif_##sz##_bold);                                     \
+      static EpdFont italic(&notoserif_##sz##_italic);                                 \
+      static EpdFont boldItalic(&notoserif_##sz##_bolditalic);                         \
+      static EpdFontFamily family(&reg, &bold, &italic, &boldItalic);                  \
+      _renderer->insertFont(sz, family);                                               \
+    }
+    POC_REG_FAMILY(8)
+    POC_REG_FAMILY(9)
+    POC_REG_FAMILY(10)
+    POC_REG_FAMILY(12)
+#undef POC_REG_FAMILY
+    _spec.fontId = POC_FONT_SIZES[_fontIdx];
     _spec.viewportWidth = 240 - 2 * POC_MARGIN;
     _spec.viewportHeight = 320 - 2 * POC_MARGIN - POC_FOOTER_H;
     _spec.hyphenationEnabled = true;
@@ -196,9 +222,10 @@ public:
     // the bottom margin (the engine's 12pt line box is ~34px tall and spilled
     // past row 320, spamming per-pixel out-of-range errors).
     char footer[64];
-    snprintf(footer, sizeof(footer), "%d/%u  ch %d/%d%s", _section->currentPage + 1,
+    snprintf(footer, sizeof(footer), "%d/%u  ch %d/%d  %dpt%s", _section->currentPage + 1,
              (unsigned)_section->estimatedTotalPages(), _spine + 1,
-             _epub ? _epub->getSpineItemsCount() : 0, _section->isBuildComplete() ? "" : " ...");
+             _epub ? _epub->getSpineItemsCount() : 0, POC_FONT_SIZES[_fontIdx],
+             _section->isBuildComplete() ? "" : " ...");
     // Tracked: the footer (page number/build progress) is this frame's CRC
     // fingerprint -- endFrame() pushes exactly when it changes. The page blit
     // itself is untracked raw pixels; without a tracked call the frame CRC is
@@ -227,6 +254,14 @@ public:
       } else if (_spine > 0) {
         openSpine(_spine - 1, 0);
       }
+      return true;
+    }
+    if (c == 'f') {
+      // Cycle reader font size. The section cache is keyed on every spec
+      // field, so the size change forces a natural relayout/rebuild.
+      _fontIdx = (_fontIdx + 1) % POC_FONT_SIZE_COUNT;
+      _spec.fontId = POC_FONT_SIZES[_fontIdx];
+      openSpine(_spine, 0);
       return true;
     }
     if (c == 'c') {

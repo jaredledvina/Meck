@@ -1372,6 +1372,10 @@ void GfxRenderer::drawBitmap(const Bitmap& bitmap, const int x, const int y, con
       const uint8_t val = outputRow[bmpX / 4] >> (6 - ((bmpX * 2) % 8)) & 0x3;
 
       if (renderMode == BW && val < 3) {
+        // MECK-PORT: thin midtones with ordered masks instead of collapsing
+        // levels 1/2 to solid black (1 -> 75% black, 2 -> 25% black).
+        if (val == 1 && (screenX & 1) && (screenY & 1)) continue;
+        if (val == 2 && ((screenX & 1) || (screenY & 1))) continue;
         drawPixel(screenX, screenY);
       } else if (renderMode == GRAYSCALE_MSB && (val == 1 || val == 2)) {
         drawPixel(screenX, screenY, false);

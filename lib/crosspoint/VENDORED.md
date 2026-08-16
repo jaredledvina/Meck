@@ -20,6 +20,14 @@ Local modifications are marked with `// MECK-PORT:` comments:
 - JpegToBmpConverter/JpegToBmpConverter.cpp, PngToBmpConverter/PngToBmpConverter.cpp —
   upstream `display` global -> crosspointHalDisplay() accessor (Meck owns a
   global named `display` of a different type)
+- GfxRenderer/GfxRenderer.cpp (drawBitmap BW path) and
+  Epub/Epub/converters/DirectPixelWriter.h — mono-panel midtones: dither
+  levels 1/2 map to 75%/25% ordered masks instead of collapsing to solid black
+- EpdFont/builtinFonts/notoserif_{8,9,10}_*.h — Meck-generated additions (not
+  upstream files): NotoSerif reading sizes for the T-Deck Pro's 129-PPI panel,
+  produced with the vendored fontconvert.py using the same flags as the stock
+  reader fonts (--2bit --compress --pnum). Noto sources are OFL-1.1
+  (builtinFonts/source/NotoSerif/OFL.txt).
 
 Engine build flags carried in variants/lilygo_tdeck_pro/platformio.ini:
 -std=gnu++17, -DXML_GE=0, -DXML_CONTEXT_BYTES=1024,

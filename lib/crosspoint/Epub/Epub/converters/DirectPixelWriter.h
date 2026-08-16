@@ -170,6 +170,18 @@ struct DirectPixelWriter {
     const int phyX = rowPhyXBase + logicalX * phyXStepX;
     const int phyY = rowPhyYBase + logicalX * phyYStepX;
 
+    // MECK-PORT: on mono panels the 4 dither levels used to collapse to solid
+    // black for 0/1/2 (photos rendered as blobs). Keep 0 solid and thin the
+    // midtones with ordered masks in physical space: 1 -> 75% black, 2 -> 25%.
+    if (mode == GfxRenderer::BW && state) {
+      const bool skipBlack = (pixelValue == 1 && (phyX & 1) && (phyY & 1)) ||
+                             (pixelValue == 2 && ((phyX & 1) || (phyY & 1)));
+      if (skipBlack) {
+        if (!writeWhiteInBw) return;
+        state = false;  // caller wants explicit white where the mask thins the ink
+      }
+    }
+
     // Band-local row. The unsigned compare drops both off-band pixels (strip
     // mode) and any out-of-frame row (full-frame mode) in one branch.
     const int sy = phyY - originY;
