@@ -2234,7 +2234,9 @@ void setup() {
         delay(250);
         MESH_DEBUG_PRINTLN("setup() - SD card retry %d/3", attempt + 1);
       }
-      mounted = SD.begin(SDCARD_CS, displaySpi, 4000000);
+      // MECK-PORT: max_files raised from the ESP32 default of 5 — the
+      // crosspoint chapter parser holds 6 files open concurrently.
+      mounted = SD.begin(SDCARD_CS, displaySpi, 4000000, "/sd", 10);
     }
 
     if (mounted) {

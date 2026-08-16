@@ -86,6 +86,9 @@ class UITask : public AbstractUITask {
   UIScreen* channel_picker_screen;  // Channel picker (bubble/list view)
   UIScreen* contacts_screen; // Contacts list screen
   UIScreen* text_reader;     // *** NEW: Text reader screen ***
+#ifdef MECK_CROSSPOINT_POC
+  UIScreen* crosspoint_poc = nullptr;  // Crosspoint engine PoC reader
+#endif
   UIScreen* notes_screen;    // Notes editor screen
   UIScreen* settings_screen; // Settings/onboarding screen
   UIScreen* audiobook_screen; // Audiobook player screen (null if not available)
@@ -193,6 +196,9 @@ public:
   void gotoDMConversation(const char* contactName, int contactIdx = -1, uint8_t perms = 0);
   void gotoContactsScreen(); // Navigate to contacts list
   void gotoTextReader();     // *** NEW: Navigate to text reader ***
+#ifdef MECK_CROSSPOINT_POC
+  void gotoCrosspointPoc();  // Crosspoint engine PoC reader
+#endif
   void gotoNotesScreen();    // Navigate to notes editor
   void gotoSettingsScreen(); // Navigate to settings
   void gotoOnboarding();     // Navigate to settings in onboarding mode

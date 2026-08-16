@@ -69,6 +69,16 @@
 #if !defined(LILYGO_TECHO_LITE) && !defined(LILYGO_TECHO_CARD)
 #include "TextReaderScreen.h"
 #endif
+#ifdef MECK_CROSSPOINT_POC
+// First-level engine includes so the PlatformIO LDF (chain mode) registers the
+// vendored crosspoint libraries as dependencies of this source file; it does
+// not follow them reliably through CrosspointPocScreen.h.
+#include <Epub.h>
+#include <GfxRenderer.h>
+#include <HalDisplay.h>
+#include <HalStorage.h>
+#include "CrosspointPocScreen.h"
+#endif
 #include "SettingsScreen.h"
 #ifdef MECK_AUDIO_VARIANT
 #include "AudiobookPlayerScreen.h"
@@ -1573,6 +1583,9 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   ((ContactsScreen*)contacts_screen)->setDMUnreadPtr(_dmUnread);
 #if !defined(LILYGO_TECHO_LITE) && !defined(LILYGO_TECHO_CARD)
   text_reader = new TextReaderScreen(this, node_prefs);
+#ifdef MECK_CROSSPOINT_POC
+  crosspoint_poc = new CrosspointPocScreen([this]() { this->gotoHomeScreen(); });
+#endif
   notes_screen = new NotesScreen(this, node_prefs);
 #else
   text_reader = nullptr;   // T-Echo Lite: excluded to save RAM (256KB nRF52)
@@ -3130,7 +3143,29 @@ void UITask::gotoContactsScreen() {
   _next_refresh = 100;
 }
 
+#ifdef MECK_CROSSPOINT_POC
+void UITask::gotoCrosspointPoc() {
+  if (!crosspoint_poc) return;
+  CrosspointPocScreen* poc = (CrosspointPocScreen*)crosspoint_poc;
+  if (_display != NULL) {
+    poc->enter(*_display);
+  }
+  setCurrScreen(crosspoint_poc);
+  if (_display != NULL && !_display->isOn()) {
+    _display->turnOn();
+  }
+  _auto_off = millis() + AUTO_OFF_MILLIS;
+  _next_refresh = 100;
+}
+#endif
+
 void UITask::gotoTextReader() {
+#ifdef MECK_CROSSPOINT_POC
+  // PoC branch: the crosspoint engine replaces the old reader; every existing
+  // entry point (home tile, 'E' key, touch) lands here.
+  gotoCrosspointPoc();
+  return;
+#endif
   if (!text_reader) return;  // Not available on this platform
 #if !defined(LILYGO_TECHO_LITE) && !defined(LILYGO_TECHO_CARD)
   TextReaderScreen* reader = (TextReaderScreen*)text_reader;
