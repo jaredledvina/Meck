@@ -152,7 +152,6 @@ class CrosspointPocScreen : public UIScreen {
         }
       }
     }
-    gx.invalidateFrameCRC();
     hal.clearDirty();
   }
 
@@ -177,9 +176,11 @@ public:
   int render(DisplayDriver& d) override {
     GxEPDDisplay& gx = static_cast<GxEPDDisplay&>(d);
     if (!_ready || !_section) {
-      gx.drawTextRaw(4, 20, "Crosspoint PoC:", gx.rawFgColor());
-      gx.drawTextRaw(4, 34, _status, gx.rawFgColor());
-      gx.invalidateFrameCRC();
+      // Tracked raw text: feeds the frame CRC so endFrame() actually pushes.
+      // An all-raw frame otherwise computes CRC 0, which equals the
+      // invalidateFrameCRC() sentinel, and the panel never refreshes.
+      gx.drawTextRawTracked(4, 20, "Crosspoint PoC:", gx.rawFgColor());
+      gx.drawTextRawTracked(4, 34, _status, gx.rawFgColor());
       return 60000;
     }
     if (_section->pageCount > 0 && _section->currentPage >= _section->pageCount) {
@@ -198,7 +199,11 @@ public:
     snprintf(footer, sizeof(footer), "%d/%u  ch %d/%d%s", _section->currentPage + 1,
              (unsigned)_section->estimatedTotalPages(), _spine + 1,
              _epub ? _epub->getSpineItemsCount() : 0, _section->isBuildComplete() ? "" : " ...");
-    gx.drawTextRaw(POC_MARGIN, 320 - 10, footer, gx.rawFgColor());
+    // Tracked: the footer (page number/build progress) is this frame's CRC
+    // fingerprint -- endFrame() pushes exactly when it changes. The page blit
+    // itself is untracked raw pixels; without a tracked call the frame CRC is
+    // 0 == the invalidate sentinel and endFrame() never refreshes the panel.
+    gx.drawTextRawTracked(POC_MARGIN, 320 - 10, footer, gx.rawFgColor());
     return _section->isBuildComplete() ? 60000 : 1500;
   }
 
