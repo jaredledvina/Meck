@@ -109,8 +109,24 @@ bool tryParseNumber(std::string_view s, T& out) {
   const char* begin = s.data();
   const char* end = s.data() + s.size();
   if (begin < end && *begin == '+') ++begin;
-  const auto r = std::from_chars(begin, end, out);
-  return r.ec == std::errc{} && r.ptr == end;
+  // MECK-PORT: GCC 8.4 has integral-only std::from_chars; parse floats via
+  // strtof on a bounded copy (CSS tokens are short), keep from_chars for
+  // integrals.
+  if constexpr (std::is_floating_point_v<T>) {
+    char buf[32];
+    const size_t n = static_cast<size_t>(end - begin);
+    if (n == 0 || n >= sizeof(buf)) return false;
+    memcpy(buf, begin, n);
+    buf[n] = '\0';
+    char* endp = nullptr;
+    const float v = strtof(buf, &endp);
+    if (endp != buf + n) return false;
+    out = static_cast<T>(v);
+    return true;
+  } else {
+    const auto r = std::from_chars(begin, end, out);
+    return r.ec == std::errc{} && r.ptr == end;
+  }
 }
 
 // Collect up to 4 whitespace-separated tokens for a CSS edge-value shorthand

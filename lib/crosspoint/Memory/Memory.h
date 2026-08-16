@@ -20,14 +20,14 @@
 //   someApi(buf.get(), size);
 //
 
-template <typename T, typename... Args>
-  requires(!std::is_array_v<T>)
+// MECK-PORT: C++20 requires-clauses / std::is_unbounded_array_v replaced with
+// C++17 enable_if for GCC 8.4 (Arduino core 2.x). Signatures unchanged.
+template <typename T, typename... Args, typename std::enable_if<!std::is_array<T>::value, int>::type = 0>
 std::unique_ptr<T> makeUniqueNoThrow(Args&&... args) {
   return std::unique_ptr<T>(new (std::nothrow) T(std::forward<Args>(args)...));
 }
 
-template <typename T>
-  requires std::is_unbounded_array_v<T>
+template <typename T, typename std::enable_if<std::is_array<T>::value && std::extent<T>::value == 0, int>::type = 0>
 std::unique_ptr<T> makeUniqueNoThrow(size_t count) {
   using Elem = std::remove_extent_t<T>;
   return std::unique_ptr<T>(new (std::nothrow) Elem[count]());
