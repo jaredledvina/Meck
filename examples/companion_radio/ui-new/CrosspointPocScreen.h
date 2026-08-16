@@ -165,6 +165,15 @@ public:
     if (!_ready) _ready = openBook();  // keep in-session position on re-entry
   }
 
+  void poll() override {
+    // Advance an in-progress chapter build a little every loop tick. Pure
+    // CPU+SD work, no display involvement -- the mesh loop runs between ticks
+    // and renders stay on their own (slower) cadence.
+    if (_ready && _section && _section->isBuilding() && !_section->isBuildComplete()) {
+      _section->buildSomeMore(2);
+    }
+  }
+
   int render(DisplayDriver& d) override {
     GxEPDDisplay& gx = static_cast<GxEPDDisplay&>(d);
     if (!_ready || !_section) {
@@ -173,8 +182,6 @@ public:
       gx.invalidateFrameCRC();
       return 60000;
     }
-    // Advance an in-progress chapter build a little on every render tick.
-    if (_section->isBuilding() && !_section->isBuildComplete()) _section->buildSomeMore(2);
     if (_section->pageCount > 0 && _section->currentPage >= _section->pageCount) {
       _section->currentPage = _section->pageCount - 1;
     }
@@ -183,13 +190,16 @@ public:
     if (page) {
       page->render(*_renderer, _spec.fontId, POC_MARGIN, POC_MARGIN);
     }
+    blit(gx);
+    // Footer drawn AFTER the blit with the built-in 5x7 raw font: stays inside
+    // the bottom margin (the engine's 12pt line box is ~34px tall and spilled
+    // past row 320, spamming per-pixel out-of-range errors).
     char footer[64];
     snprintf(footer, sizeof(footer), "%d/%u  ch %d/%d%s", _section->currentPage + 1,
              (unsigned)_section->estimatedTotalPages(), _spine + 1,
              _epub ? _epub->getSpineItemsCount() : 0, _section->isBuildComplete() ? "" : " ...");
-    _renderer->drawText(_spec.fontId, POC_MARGIN, 320 - POC_FOOTER_H - 2, footer, true);
-    blit(gx);
-    return _section->isBuildComplete() ? 60000 : 300;
+    gx.drawTextRaw(POC_MARGIN, 320 - 10, footer, gx.rawFgColor());
+    return _section->isBuildComplete() ? 60000 : 1500;
   }
 
   bool handleInput(char c) override {

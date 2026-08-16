@@ -4711,6 +4711,17 @@ void handleKeyboardInput() {
   }
   #endif // MECK_AUDIO_VARIANT
 
+#ifdef MECK_CROSSPOINT_POC
+  // *** CROSSPOINT POC READER MODE ***
+  // Bypass the global letter shortcuts (c=contacts etc.) while the PoC reader
+  // is the current screen; it consumes navigation keys and exits itself on
+  // q/Esc via its exit callback.
+  if (ui_task.isOnCrosspointPoc()) {
+    ui_task.injectKey(key);
+    return;
+  }
+#endif
+
   // *** TEXT READER MODE ***
   if (readerMode) {
     TextReaderScreen* reader = (TextReaderScreen*)ui_task.getTextReaderScreen();
