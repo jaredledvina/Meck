@@ -31,6 +31,15 @@
 #include <HalDisplay.h>
 #include <HalStorage.h>
 #include <SD.h>
+#include <Epub/blocks/ImageBlock.h>
+#include <builtinFonts/notoserif_6_regular.h>
+#include <builtinFonts/notoserif_6_bold.h>
+#include <builtinFonts/notoserif_6_italic.h>
+#include <builtinFonts/notoserif_6_bolditalic.h>
+#include <builtinFonts/notoserif_7_regular.h>
+#include <builtinFonts/notoserif_7_bold.h>
+#include <builtinFonts/notoserif_7_italic.h>
+#include <builtinFonts/notoserif_7_bolditalic.h>
 #include <builtinFonts/notoserif_8_regular.h>
 #include <builtinFonts/notoserif_8_bold.h>
 #include <builtinFonts/notoserif_8_italic.h>
@@ -56,8 +65,8 @@
 #define POC_MARGIN   8
 #define POC_FOOTER_H 14
 
-static constexpr int POC_FONT_SIZES[] = {9, 10, 12, 8};  // 'f' cycle order; default 9pt
-static constexpr int POC_FONT_SIZE_COUNT = 4;
+static constexpr int POC_FONT_SIZES[] = {9, 10, 12, 8, 7, 6};  // 'f' cycle order; default 9pt
+static constexpr int POC_FONT_SIZE_COUNT = 6;
 
 class CrosspointPocScreen : public UIScreen {
   std::function<void()> _exitCb;
@@ -67,8 +76,22 @@ class CrosspointPocScreen : public UIScreen {
   ReaderRenderSpec _spec;
   int _spine = 0;
   int _fontIdx = 0;
+  bool _landscape = false;
   bool _ready = false;
   char _status[96] = "not initialized";
+
+  // Orientation + viewport in one place. On the native-portrait GDEQ031T10,
+  // the engine's LandscapeCounterClockwise is the identity (logical 240x320)
+  // and Portrait applies a 90-degree rotation (logical 320x240) -- the enum
+  // names assume the native-landscape Xteink panels. The blit is unaffected:
+  // the engine framebuffer stays in physical panel space either way.
+  void applySpecGeometry() {
+    _renderer->setOrientation(_landscape ? GfxRenderer::Portrait : GfxRenderer::LandscapeCounterClockwise);
+    _spec.fontId = POC_FONT_SIZES[_fontIdx];
+    const int footerH = _renderer->getLineHeight(6) + 2;
+    _spec.viewportWidth = _renderer->getScreenWidth() - 2 * POC_MARGIN;
+    _spec.viewportHeight = _renderer->getScreenHeight() - 2 * POC_MARGIN - footerH;
+  }
 
   void initEngineOnce() {
     if (_renderer) return;
@@ -80,7 +103,6 @@ class CrosspointPocScreen : public UIScreen {
     // GDEQ031T10 is native-portrait; LandscapeCounterClockwise is the identity
     // transform => logical 240x320 portrait. (The enum names assume the
     // native-landscape Xteink panels the engine grew up on.)
-    _renderer->setOrientation(GfxRenderer::LandscapeCounterClockwise);
     // The built-in Noto fonts are DEFLATE-compressed; glyph draws go through
     // FontCacheManager -> FontDecompressor (mirrors crosspoint src/main.cpp:311-315).
     // Without this wiring every glyph returns null and pages render blank.
@@ -103,14 +125,14 @@ class CrosspointPocScreen : public UIScreen {
       static EpdFontFamily family(&reg, &bold, &italic, &boldItalic);                  \
       _renderer->insertFont(sz, family);                                               \
     }
+    POC_REG_FAMILY(6)
+    POC_REG_FAMILY(7)
     POC_REG_FAMILY(8)
     POC_REG_FAMILY(9)
     POC_REG_FAMILY(10)
     POC_REG_FAMILY(12)
 #undef POC_REG_FAMILY
-    _spec.fontId = POC_FONT_SIZES[_fontIdx];
-    _spec.viewportWidth = 240 - 2 * POC_MARGIN;
-    _spec.viewportHeight = 320 - 2 * POC_MARGIN - POC_FOOTER_H;
+    applySpecGeometry();
     _spec.hyphenationEnabled = true;
     _spec.embeddedStyle = true;
   }
@@ -144,6 +166,13 @@ class CrosspointPocScreen : public UIScreen {
       _epub.reset();
       return false;
     }
+    // Images are lazily pulled from the zip on first visit to their page;
+    // without this extractor callback every image renders as an empty
+    // placeholder frame (mirrors EpubReaderActivity.cpp:186-189).
+    ImageBlock::clearSessionRenderFailures();
+    ImageBlock::setExtractor(_epub.get(), [](void* ctx, const char* src, const char* dest) {
+      return static_cast<Epub*>(ctx)->extractItemToFile(src, dest);
+    });
     const int start = _epub->getSpineIndexForTextReference();
     return openSpine(start >= 0 ? start : 0, 0);
   }
@@ -184,6 +213,8 @@ class CrosspointPocScreen : public UIScreen {
 public:
   explicit CrosspointPocScreen(std::function<void()> exitCb) : _exitCb(std::move(exitCb)) {}
 
+  bool isLandscape() const { return _landscape; }
+
   void enter(DisplayDriver& d) {
     (void)d;
     initEngineOnce();
@@ -217,20 +248,21 @@ public:
     if (page) {
       page->render(*_renderer, _spec.fontId, POC_MARGIN, POC_MARGIN);
     }
-    blit(gx);
-    // Footer drawn AFTER the blit with the built-in 5x7 raw font: stays inside
-    // the bottom margin (the engine's 12pt line box is ~34px tall and spilled
-    // past row 320, spamming per-pixel out-of-range errors).
     char footer[64];
     snprintf(footer, sizeof(footer), "%d/%u  ch %d/%d  %dpt%s", _section->currentPage + 1,
              (unsigned)_section->estimatedTotalPages(), _spine + 1,
              _epub ? _epub->getSpineItemsCount() : 0, POC_FONT_SIZES[_fontIdx],
              _section->isBuildComplete() ? "" : " ...");
-    // Tracked: the footer (page number/build progress) is this frame's CRC
-    // fingerprint -- endFrame() pushes exactly when it changes. The page blit
-    // itself is untracked raw pixels; without a tracked call the frame CRC is
-    // 0 == the invalidate sentinel and endFrame() never refreshes the panel.
-    gx.drawTextRawTracked(POC_MARGIN, 320 - 10, footer, gx.rawFgColor());
+    // Footer via the engine (orientation-aware; 6pt line fits the reserved
+    // strip below the viewport in both portrait and landscape).
+    _renderer->drawText(6, POC_MARGIN, _renderer->getScreenHeight() - _renderer->getLineHeight(6) - 1, footer, true);
+    blit(gx);
+    // CRC fingerprint: endFrame() pushes only when the frame's draw-call CRC
+    // changes, and the blit is untracked raw pixels (an all-raw frame hashes
+    // to the invalidate sentinel and never refreshes). Track the footer text
+    // in the BACKGROUND color at the margin corner: the CRC hashes arguments,
+    // not pixels, so this fingerprints the frame without visible ink.
+    gx.drawTextRawTracked(1, 1, footer, gx.isDarkMode() ? GxEPD_BLACK : GxEPD_WHITE);
     return _section->isBuildComplete() ? 60000 : 1500;
   }
 
@@ -254,6 +286,14 @@ public:
       } else if (_spine > 0) {
         openSpine(_spine - 1, 0);
       }
+      return true;
+    }
+    if (c == 'r') {
+      // Toggle sideways (landscape) reading. Viewport swap changes the spec,
+      // which invalidates the section cache and relayouts naturally.
+      _landscape = !_landscape;
+      applySpecGeometry();
+      openSpine(_spine, 0);
       return true;
     }
     if (c == 'f') {

@@ -3144,6 +3144,10 @@ void UITask::gotoContactsScreen() {
 }
 
 #ifdef MECK_CROSSPOINT_POC
+bool UITask::crosspointPocLandscape() const {
+  return crosspoint_poc && ((CrosspointPocScreen*)crosspoint_poc)->isLandscape();
+}
+
 void UITask::gotoCrosspointPoc() {
   if (!crosspoint_poc) return;
   CrosspointPocScreen* poc = (CrosspointPocScreen*)crosspoint_poc;

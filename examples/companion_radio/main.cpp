@@ -1278,9 +1278,14 @@ static void lastHeardToggleContact() {
     }
 
 #ifdef MECK_CROSSPOINT_POC
-    // Crosspoint PoC reader: full-screen page view. Tap left third = previous
-    // page, anywhere else = next page (screen handles 'p'/'n').
+    // Crosspoint PoC reader: full-screen page view. Tap the leading third of
+    // the reading direction = previous page, anywhere else = next page. In
+    // landscape (engine Portrait rotation) the reading x-axis runs along the
+    // panel's physical y-axis.
     if (ui_task.isOnCrosspointPoc()) {
+      if (ui_task.crosspointPocLandscape()) {
+        return (y < 107) ? 'p' : 'n';
+      }
       return (x < 80) ? 'p' : 'n';
     }
 #endif
@@ -1653,8 +1658,13 @@ static void lastHeardToggleContact() {
     bool horizontal = abs(dx) > abs(dy);
 
 #ifdef MECK_CROSSPOINT_POC
-    // Crosspoint PoC reader: swipe left = next page, swipe right = previous.
+    // Crosspoint PoC reader: swipe against reading direction = next page. In
+    // landscape the reading axis is the panel's physical y-axis.
     if (ui_task.isOnCrosspointPoc()) {
+      if (ui_task.crosspointPocLandscape()) {
+        if (!horizontal) return (dy < 0) ? 'n' : 'p';
+        return 0;
+      }
       if (horizontal) return (dx < 0) ? 'n' : 'p';
       return 0;
     }

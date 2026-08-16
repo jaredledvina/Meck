@@ -198,6 +198,7 @@ public:
   void gotoTextReader();     // *** NEW: Navigate to text reader ***
 #ifdef MECK_CROSSPOINT_POC
   void gotoCrosspointPoc();  // Crosspoint engine PoC reader
+  bool crosspointPocLandscape() const;  // sideways-reading state, for touch mapping
 #endif
   void gotoNotesScreen();    // Navigate to notes editor
   void gotoSettingsScreen(); // Navigate to settings
