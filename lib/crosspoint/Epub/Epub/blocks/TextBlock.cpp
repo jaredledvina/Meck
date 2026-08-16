@@ -8,7 +8,9 @@
 
 #include <cstring>
 
-#include "../../../../src/fontIds.h"
+// MECK-PORT: upstream reaches into crosspoint's src/ by relative path; the
+// same file is vendored at MeckHal/fontIds.h and resolved via the include path.
+#include <fontIds.h>
 
 size_t TextBlock::arenaSize(const uint16_t wordCount, const bool hasFocus, const uint16_t textBytes) {
   // Layout documented in TextBlock.h: 16-bit arrays first, then 8-bit arrays, then text.

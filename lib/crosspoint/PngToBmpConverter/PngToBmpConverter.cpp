@@ -829,8 +829,10 @@ bool PngToBmpConverter::pngFileToBmpStreamInternal(HalFile& pngFile, Print& bmpO
 
 bool PngToBmpConverter::pngFileToBmpStream(HalFile& pngFile, Print& bmpOut, bool crop) {
   // Use runtime display dimensions (swapped for portrait cover sizing)
-  const int targetWidth = display.getDisplayHeight();
-  const int targetHeight = display.getDisplayWidth();
+  // MECK-PORT: upstream's `display` global is replaced by the singleton
+  // accessor (Meck already owns a global named `display` of another type).
+  const int targetWidth = crosspointHalDisplay().getDisplayHeight();
+  const int targetHeight = crosspointHalDisplay().getDisplayWidth();
   return pngFileToBmpStreamInternal(pngFile, bmpOut, targetWidth, targetHeight, false, crop);
 }
 

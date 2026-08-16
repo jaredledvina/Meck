@@ -62,7 +62,8 @@ constexpr char asciiToLower(const char c) { return (c >= 'A' && c <= 'Z') ? stat
 
 // Case-insensitive equality on ASCII. lowercaseKeyword MUST already be
 // lowercase; CSS keywords are ASCII by spec so byte-wise tolower is safe.
-constexpr bool iequalsAscii(std::string_view value, std::string_view lowercaseKeyword) {
+// MECK-PORT: std::equal is not constexpr until C++20; inline for GCC 8.4.
+inline bool iequalsAscii(std::string_view value, std::string_view lowercaseKeyword) {
   return std::equal(value.begin(), value.end(), lowercaseKeyword.begin(), lowercaseKeyword.end(),
                     [](char a, char b) { return asciiToLower(a) == b; });
 }
@@ -497,7 +498,9 @@ void CssParser::processRuleBlockWithStyle(std::string_view selectorGroup, const 
 
         // Store or merge with existing. Hash/equal are case-insensitive, so two
         // selectors that differ only in ASCII case collide on insert and merge.
-        auto it = rulesBySelector_.find(sel);
+        // MECK-PORT: heterogeneous unordered_map lookup is C++20; materialize
+        // the key for GCC 8.4. Hash/equal semantics are unchanged.
+        auto it = rulesBySelector_.find(std::string(sel));
         if (it != rulesBySelector_.end()) {
           it->second.applyOver(style);
         } else {
@@ -668,17 +671,24 @@ CssStyle CssParser::resolveStyle(std::string_view tagName, std::string_view clas
 
   // 1. Apply element-level style (lowest priority). The map's hash/equal are
   // case-insensitive, so the raw tagName view can be used as the lookup key.
-  if (auto it = rulesBySelector_.find(tagName); it != rulesBySelector_.end()) {
+  // MECK-PORT: heterogeneous unordered_map lookup is C++20; materialize the
+  // keys for GCC 8.4. The composite ".cls" / "tag.cls" strings hash exactly
+  // like upstream's CompositeKey (same character sequence, same
+  // case-insensitive hash/equal).
+  if (auto it = rulesBySelector_.find(std::string(tagName)); it != rulesBySelector_.end()) {
     result.applyOver(it->second);
   }
 
   if (classAttr.empty()) return result;
 
   // TODO: Support combinations of classes (e.g. style on .class1.class2)
-  // 2. Apply class styles (medium priority). The transparent hash/equal accept
-  // a CompositeKey, so we never materialize the concatenation.
+  // 2. Apply class styles (medium priority).
   forEachDelimitedToken(classAttr, isCssWhitespace, [&](std::string_view cls) {
-    if (auto it = rulesBySelector_.find(CompositeKey{".", cls}); it != rulesBySelector_.end()) {
+    std::string key;
+    key.reserve(1 + cls.size());
+    key.push_back('.');
+    key.append(cls.data(), cls.size());
+    if (auto it = rulesBySelector_.find(key); it != rulesBySelector_.end()) {
       result.applyOver(it->second);
     }
   });
@@ -686,7 +696,12 @@ CssStyle CssParser::resolveStyle(std::string_view tagName, std::string_view clas
   // TODO: Support combinations of classes (e.g. style on p.class1.class2)
   // 3. Apply element.class styles (higher priority).
   forEachDelimitedToken(classAttr, isCssWhitespace, [&](std::string_view cls) {
-    if (auto it = rulesBySelector_.find(CompositeKey{tagName, ".", cls}); it != rulesBySelector_.end()) {
+    std::string key;
+    key.reserve(tagName.size() + 1 + cls.size());
+    key.append(tagName.data(), tagName.size());
+    key.push_back('.');
+    key.append(cls.data(), cls.size());
+    if (auto it = rulesBySelector_.find(key); it != rulesBySelector_.end()) {
       result.applyOver(it->second);
     }
   });
