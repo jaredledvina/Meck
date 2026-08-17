@@ -469,6 +469,14 @@ class CrosspointReaderScreen : public UIScreen {
 
   void openLinksList() {
     if (_pageLinks.empty()) return;
+    // Upstream auto-follows when the page has exactly one footnote link.
+    if (_pageLinks.size() == 1) {
+      NavItem item;
+      item.href = _pageLinks[0].href;
+      item.spineIdx = -1;
+      followNavItem(item);
+      return;
+    }
     _navItems.clear();
     _navActions.clear();
     for (const auto& fn : _pageLinks) {
@@ -940,6 +948,15 @@ private:
       return false;
     }
     if (c == KEY_CANCEL || c == 'q') {
+      // Upstream convention: Back first restores the position a followed
+      // footnote/TOC jump left from; only with an empty stack does it leave
+      // the book.
+      if (_posDepth > 0 && _section) {
+        _posDepth--;
+        _pendingAnchor.clear();
+        if (openSpine(_posStack[_posDepth].spine, _posStack[_posDepth].page)) markNav();
+        return true;
+      }
       flushResume();  // persist position before leaving the book
       // With more than one list entry on the card, 'q' backs out to the list.
       if (_ready && pickerRowCount() > 1) {

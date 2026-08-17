@@ -1266,6 +1266,33 @@ static void lastHeardToggleContact() {
   #endif
 
   // Map a single tap based on current screen context
+#ifdef MECK_CROSSPOINT_READER
+  // Upstream Xteink reader tap zones, shared by tap and long-press (the
+  // upstream default treats a held zone press as a normal page turn): outer
+  // thirds of the reading direction turn pages (leading = previous), the
+  // center third (both axes) opens the reader menu. Orientation 1 (engine
+  // Portrait, 90 degrees): logical-left = physical bottom (verified on
+  // device); orientation 2 is its flip.
+  static char crosspointReaderZoneKey(int16_t x, int16_t y) {
+    int16_t lx, ly, lw, lh;
+    switch (ui_task.crosspointReaderOrientation()) {
+      case 1:
+        lx = 319 - y; ly = 239 - x; lw = 320; lh = 240;
+        break;
+      case 2:
+        lx = y; ly = x; lw = 320; lh = 240;
+        break;
+      default:
+        lx = x; ly = y; lw = 240; lh = 320;
+        break;
+    }
+    if (lx < lw / 3) return 'p';
+    if (lx >= lw - lw / 3) return 'n';
+    if (ly >= lh / 3 && ly < lh - lh / 3) return '\r';  // center: reader menu
+    return 0;
+  }
+#endif
+
   static char mapTouchTap(int16_t x, int16_t y) {
     // Convert physical screen coords to virtual (128×128)
     int vx, vy;
@@ -1286,27 +1313,7 @@ static void lastHeardToggleContact() {
       if (ui_task.crosspointReaderPicking()) {
         return '\r';  // tap opens the selected book (swipe moves the cursor)
       }
-      // Upstream Xteink tap zones: outer thirds of the reading direction turn
-      // pages (leading = previous), and the center third (both axes) opens the
-      // reader menu. Orientation 1 (engine Portrait, 90 degrees): logical-left
-      // = physical bottom (verified on device); orientation 2 is its flip.
-      // Logical coordinates (lx along reading width, ly down the page):
-      int16_t lx, ly, lw, lh;
-      switch (ui_task.crosspointReaderOrientation()) {
-        case 1:
-          lx = 319 - y; ly = 239 - x; lw = 320; lh = 240;
-          break;
-        case 2:
-          lx = y; ly = x; lw = 320; lh = 240;
-          break;
-        default:
-          lx = x; ly = y; lw = 240; lh = 320;
-          break;
-      }
-      if (lx < lw / 3) return 'p';
-      if (lx >= lw - lw / 3) return 'n';
-      if (ly >= lh / 3 && ly < lh - lh / 3) return '\r';  // center: reader menu
-      return 0;
+      return crosspointReaderZoneKey(x, y);
     }
 #endif
 
@@ -1697,18 +1704,20 @@ static void lastHeardToggleContact() {
             return 0;
         }
       }
-      // Swipe toward the logical left = next page. Orientation 1: logical-left
-      // = physical bottom (dy > 0); orientation 2 is the 180-degree flip.
+      // Swipe toward the logical left = next page; a downward swipe (along the
+      // logical vertical) opens the reader menu, echoing upstream's top-edge
+      // down-swipe menu gesture. Orientation 1: logical-left = physical bottom
+      // (dy > 0), logical-down = physical left; orientation 2 is the flip.
       switch (ui_task.crosspointReaderOrientation()) {
         case 1:
           if (!horizontal) return (dy > 0) ? 'n' : 'p';
-          return 0;
+          return (dx < 0) ? '\r' : 0;
         case 2:
           if (!horizontal) return (dy < 0) ? 'n' : 'p';
-          return 0;
+          return (dx > 0) ? '\r' : 0;
         default:
           if (horizontal) return (dx < 0) ? 'n' : 'p';
-          return 0;
+          return (dy > 0) ? '\r' : 0;
       }
     }
 #endif
@@ -1818,10 +1827,13 @@ static void lastHeardToggleContact() {
     #endif
 
 #ifdef MECK_CROSSPOINT_READER
-    // Crosspoint reader: long-press opens the current page's link list
-    // (no-op on pages without links); in a list it acts as select.
+    // Crosspoint reader: a held press behaves like a tap in the same zone
+    // (upstream's default long-press behavior); in a list it acts as select.
     if (ui_task.isOnCrosspointReader()) {
-      return '\r';
+      if (ui_task.crosspointReaderPicking()) {
+        return '\r';
+      }
+      return crosspointReaderZoneKey(x, y);
     }
 #endif
 
