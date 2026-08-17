@@ -91,14 +91,21 @@ class CrosspointReaderScreen : public UIScreen {
   // 0 = portrait, 1 = landscape (logical-right at the panel's physical top),
   // 2 = landscape flipped 180 degrees. 'r' cycles through all three.
   uint8_t _orient = 0;
+  // Typography settings (upstream CrossPointSettings value spaces).
+  uint8_t _lineSpacing = 1;   // 0 Tight, 1 Normal, 2 Wide, 3 Extra Wide
+  uint8_t _alignment = 0;     // 0 Justified, 1 Left, 2 Center, 3 Right, 4 Book Style
+  bool _extraParaSpacing = false;
+  bool _hyphenation = true;
+  bool _nightMode = false;    // reader-local invert (XORs with Meck dark mode)
   bool _ready = false;
   bool _wantsLegacyTxt = false;
   char _status[96] = "not initialized";
 
   // Book picker: shown when /books holds more than one .epub (or after 'q'
   // from a book with others available).
-  enum class Mode { PICKING, READING, NAV };
+  enum class Mode { PICKING, READING, NAV, HELP };
   Mode _mode = Mode::PICKING;
+  Mode _helpReturn = Mode::READING;  // where '?' came from
 
   // Shared list UI for "links on this page" and the table of contents.
   struct NavItem {
@@ -111,7 +118,7 @@ class CrosspointReaderScreen : public UIScreen {
   int _navCursor = 0;
   const char* _navTitle = "";
   // What the NAV list currently shows, so Enter dispatches correctly.
-  enum class NavKind { LINKS, TOC, MENU, FONT, ORIENT, BOOKMARKS, PERCENT, EOB };
+  enum class NavKind { LINKS, TOC, MENU, FONT, ORIENT, BOOKMARKS, PERCENT, EOB, TEXTMENU, SPACING, ALIGN };
   NavKind _navKind = NavKind::LINKS;
   // Reader-menu actions (upstream EpubReaderMenuActivity's entry set, reduced
   // to what this port implements).
@@ -121,10 +128,17 @@ class CrosspointReaderScreen : public UIScreen {
     MA_BOOKMARKS,
     MA_TOGGLE_BOOKMARK,
     MA_TEXT,
+    MA_NIGHT,
     MA_ORIENT,
     MA_PERCENT,
     MA_CACHE,
-    MA_HOME
+    MA_HOME,
+    // Text Settings submenu rows
+    MA_TS_SIZE,
+    MA_TS_SPACING,
+    MA_TS_PARA,
+    MA_TS_ALIGN,
+    MA_TS_HYPH
   };
   std::vector<int> _navActions;
 
@@ -426,11 +440,18 @@ class CrosspointReaderScreen : public UIScreen {
     uint32_t magic;
     uint8_t version;
     uint8_t fontIdx;
-    uint8_t landscape;
+    uint8_t landscape;  // orientation mode 0/1/2
     uint8_t pad;
     int32_t spine;
     int32_t page;
     char bookPath[160];
+    // v2 additions (typography + night mode):
+    uint8_t lineSpacing;
+    uint8_t alignment;
+    uint8_t extraParaSpacing;
+    uint8_t hyphenation;
+    uint8_t nightMode;
+    uint8_t pad2[3];
   };
   static constexpr uint32_t CROSSPOINT_RESUME_MAGIC = 0x4D504F43;
   static constexpr const char* CROSSPOINT_RESUME_PATH = "/books/.crosspoint/resume.bin";
@@ -440,12 +461,17 @@ class CrosspointReaderScreen : public UIScreen {
     if (!_epub) return;
     CrosspointResume r = {};
     r.magic = CROSSPOINT_RESUME_MAGIC;
-    r.version = 1;
+    r.version = 2;
     r.fontIdx = (uint8_t)_fontIdx;
     r.landscape = _orient;  // 0/1/2 orientation mode
     r.spine = _spine;
     r.page = _section ? _section->currentPage : 0;
     strncpy(r.bookPath, _epub->getPath().c_str(), sizeof(r.bookPath) - 1);
+    r.lineSpacing = _lineSpacing;
+    r.alignment = _alignment;
+    r.extraParaSpacing = _extraParaSpacing ? 1 : 0;
+    r.hyphenation = _hyphenation ? 1 : 0;
+    r.nightMode = _nightMode ? 1 : 0;
     _cachedResumeChecked = false;  // picker's cached copy is now stale
     // Write-then-rename so a brown-out mid-write can't truncate the only copy.
     // FATFS rename fails when the destination exists, so the old record is
@@ -492,7 +518,7 @@ class CrosspointReaderScreen : public UIScreen {
       if (!Storage.openFileForRead("CPR", path, f)) continue;
       const int got = f.read(&r, sizeof(r));
       f.close();
-      if (got == (int)sizeof(r) && r.magic == CROSSPOINT_RESUME_MAGIC && r.version == 1 && r.spine >= 0 &&
+      if (got == (int)sizeof(r) && r.magic == CROSSPOINT_RESUME_MAGIC && r.version == 2 && r.spine >= 0 &&
           r.spine < 32767 && r.page >= 0 && r.page < 65535) {
         return true;
       }
@@ -535,9 +561,31 @@ class CrosspointReaderScreen : public UIScreen {
                               : _orient == 1 ? GfxRenderer::Portrait
                                              : GfxRenderer::PortraitInverted);
     _spec.fontId = CROSSPOINT_FONT_SIZES[_fontIdx];
+    // Upstream NotoSerif line-compression table (CrossPointSettings.cpp:267).
+    static constexpr float LINE_COMPRESSIONS[] = {0.95f, 1.0f, 1.1f, 1.2f};
+    _spec.lineCompression = LINE_COMPRESSIONS[_lineSpacing & 3];
+    _spec.extraParagraphSpacing = _extraParaSpacing;
+    _spec.paragraphAlignment = _alignment;
+    _spec.hyphenationEnabled = _hyphenation;
+    _spec.embeddedStyle = true;
     const int footerH = _renderer->getLineHeight(6) + 2;
     _spec.viewportWidth = _renderer->getScreenWidth() - 2 * CROSSPOINT_MARGIN;
     _spec.viewportHeight = _renderer->getScreenHeight() - 2 * CROSSPOINT_MARGIN - footerH;
+  }
+
+  // Rebuild the section for a changed spec, landing back on the same content
+  // via the re-pagination-immune visible-text offset.
+  void applySpecChangeKeepingPosition() {
+    int64_t keep = -1;
+    if (_section) {
+      if (auto off = _section->getVisibleTextOffsetForPage((uint16_t)_section->currentPage)) keep = *off;
+    }
+    applySpecGeometry();
+    if (openSpine(_spine, 0) && keep >= 0) {
+      _pendingOffset = keep;
+      tryResolvePendingOffset();
+    }
+    markNav();
   }
 
   void initEngineOnce() {
@@ -580,8 +628,6 @@ class CrosspointReaderScreen : public UIScreen {
     CROSSPOINT_REG_FAMILY(12)
 #undef CROSSPOINT_REG_FAMILY
     applySpecGeometry();
-    _spec.hyphenationEnabled = true;
-    _spec.embeddedStyle = true;
   }
 
   bool openBookAt(int idx) {
@@ -611,6 +657,11 @@ class CrosspointReaderScreen : public UIScreen {
     if (loadResume(path.c_str(), r)) {
       _fontIdx = r.fontIdx < CROSSPOINT_FONT_SIZE_COUNT ? r.fontIdx : 0;
       _orient = r.landscape <= 2 ? r.landscape : 0;
+      _lineSpacing = r.lineSpacing <= 3 ? r.lineSpacing : 1;
+      _alignment = r.alignment <= 4 ? r.alignment : 0;
+      _extraParaSpacing = r.extraParaSpacing != 0;
+      _hyphenation = r.hyphenation != 0;
+      _nightMode = r.nightMode != 0;
       applySpecGeometry();
       if (openSpine(r.spine, r.page)) {
         _mode = Mode::READING;
@@ -759,6 +810,7 @@ class CrosspointReaderScreen : public UIScreen {
     if (!_bookmarks.empty()) addMenuEntry("Bookmarks", MA_BOOKMARKS);
     addMenuEntry(_curPageBookmarked ? "Remove Bookmark" : "Toggle Bookmark", MA_TOGGLE_BOOKMARK);
     addMenuEntry("Text Settings", MA_TEXT);
+    addMenuEntry(_nightMode ? "Night Mode: On" : "Night Mode: Off", MA_NIGHT);
     addMenuEntry("Orientation", MA_ORIENT);
     addMenuEntry("Go to Percent", MA_PERCENT);
     addMenuEntry("Go Home", MA_HOME);
@@ -766,6 +818,72 @@ class CrosspointReaderScreen : public UIScreen {
     _navTitle = "Menu";
     _navKind = NavKind::MENU;
     _navCursor = 0;
+    _mode = Mode::NAV;
+  }
+
+  // Text Settings submenu: every row shows its current value, mirroring
+  // upstream's settings screen. Selections rebuild the layout in place.
+  // Cursor position to restore when re-entering the Text Settings submenu
+  // (toggles and option sublists must not bounce the cursor back to the top).
+  int _textMenuCursor = 0;
+
+  void openTextSettingsMenu() {
+    _navItems.clear();
+    _navActions.clear();
+    static const char* SPACING_NAMES[] = {"Tight", "Normal", "Wide", "Extra Wide"};
+    static const char* ALIGN_NAMES[] = {"Justified", "Left", "Center", "Right", "Book Style"};
+    char label[48];
+    snprintf(label, sizeof(label), "Font Size: %d pt", CROSSPOINT_FONT_SIZES[_fontIdx]);
+    addMenuEntry(label, MA_TS_SIZE);
+    snprintf(label, sizeof(label), "Line Spacing: %s", SPACING_NAMES[_lineSpacing & 3]);
+    addMenuEntry(label, MA_TS_SPACING);
+    snprintf(label, sizeof(label), "Paragraph Spacing: %s", _extraParaSpacing ? "On" : "Off");
+    addMenuEntry(label, MA_TS_PARA);
+    snprintf(label, sizeof(label), "Alignment: %s", ALIGN_NAMES[_alignment < 5 ? _alignment : 0]);
+    addMenuEntry(label, MA_TS_ALIGN);
+    snprintf(label, sizeof(label), "Hyphenation: %s", _hyphenation ? "On" : "Off");
+    addMenuEntry(label, MA_TS_HYPH);
+    _navTitle = "Text Settings";
+    _navKind = NavKind::TEXTMENU;
+    _navCursor = _textMenuCursor < (int)_navItems.size() ? _textMenuCursor : 0;
+    _mode = Mode::NAV;
+  }
+
+  void openSpacingList() {
+    _navItems.clear();
+    _navActions.clear();
+    static const char* NAMES[] = {"Tight", "Normal", "Wide", "Extra Wide"};
+    for (int i = 0; i < 4; i++) {
+      String label = NAMES[i];
+      if (i == _lineSpacing) label += "  *";
+      NavItem item;
+      item.label = label;
+      item.spineIdx = -1;
+      _navItems.push_back(item);
+      _navActions.push_back(i);
+    }
+    _navTitle = "Line Spacing";
+    _navKind = NavKind::SPACING;
+    _navCursor = _lineSpacing;
+    _mode = Mode::NAV;
+  }
+
+  void openAlignList() {
+    _navItems.clear();
+    _navActions.clear();
+    static const char* NAMES[] = {"Justified", "Left", "Center", "Right", "Book Style"};
+    for (int i = 0; i < 5; i++) {
+      String label = NAMES[i];
+      if (i == _alignment) label += "  *";
+      NavItem item;
+      item.label = label;
+      item.spineIdx = -1;
+      _navItems.push_back(item);
+      _navActions.push_back(i);
+    }
+    _navTitle = "Alignment";
+    _navKind = NavKind::ALIGN;
+    _navCursor = _alignment;
     _mode = Mode::NAV;
   }
 
@@ -828,10 +946,35 @@ class CrosspointReaderScreen : public UIScreen {
         openPercentList();
         break;
       case MA_TEXT:
-        openFontList();
+        _textMenuCursor = 0;  // fresh entry from the reader menu
+        openTextSettingsMenu();
+        break;
+      case MA_NIGHT:
+        _nightMode = !_nightMode;
+        markNav();
+        _mode = Mode::READING;
         break;
       case MA_ORIENT:
         openOrientList();
+        break;
+      case MA_TS_SIZE:
+        openFontList();
+        break;
+      case MA_TS_SPACING:
+        openSpacingList();
+        break;
+      case MA_TS_PARA:
+        _extraParaSpacing = !_extraParaSpacing;
+        applySpecChangeKeepingPosition();
+        openTextSettingsMenu();  // stay in the submenu with the updated value
+        break;
+      case MA_TS_ALIGN:
+        openAlignList();
+        break;
+      case MA_TS_HYPH:
+        _hyphenation = !_hyphenation;
+        applySpecChangeKeepingPosition();
+        openTextSettingsMenu();
         break;
       case MA_CACHE:
         if (_epub) {
@@ -855,6 +998,46 @@ class CrosspointReaderScreen : public UIScreen {
         }
         break;
     }
+  }
+
+  // Help overlay: the tap zones drawn at their real boundaries for the
+  // current orientation, with the key reference underneath. Any key or tap
+  // returns to where '?' was pressed.
+  int renderHelp(GxEPDDisplay& gx) {
+    applySpecGeometry();
+    const int w = _renderer->getScreenWidth();
+    const int h = _renderer->getScreenHeight();
+    _renderer->clearScreen();
+    const int zw = w / 3;
+    const int zh = h / 3;
+    // Tap zones: outer thirds page-turn, center box = menu.
+    _renderer->drawRect(0, 0, zw, h, true);
+    _renderer->drawRect(w - zw, 0, zw, h, true);
+    _renderer->drawRect(zw, zh, w - 2 * zw, h - 2 * zh, true);
+    _renderer->drawCenteredText(9, zh / 2, "Tap zones", true, EpdFontFamily::BOLD);
+    _renderer->drawText(9, 4, h / 2, "prev", true);
+    const int nextW = _renderer->getTextWidth(9, "next");
+    _renderer->drawText(9, w - nextW - 4, h / 2, "next", true);
+    _renderer->drawCenteredText(9, h / 2, "menu", true);
+    // Key reference across the lower part of the screen (short lines so the
+    // 240px portrait width fits them at 6pt).
+    static const char* LINES[] = {
+        "n/d/s/space next   p/a/w prev",
+        "[ ] chapter   b back-jump",
+        "enter or center tap = menu",
+        "t toc  l links  f size  r rotate",
+        "q back/exit   ? this help",
+        "lists: w/s move, enter, q back",
+        "swipe across a list = back",
+    };
+    const int lineH = _renderer->getLineHeight(6) + 1;
+    int y = h - 8 - lineH * (int)(sizeof(LINES) / sizeof(LINES[0]));
+    for (const char* line : LINES) {
+      _renderer->drawText(6, 6, y, line, true);
+      y += lineH;
+    }
+    blit(gx);
+    return 60000;
   }
 
   // Nav list: same visual language as the book list, no marquee/star.
@@ -970,8 +1153,9 @@ class CrosspointReaderScreen : public UIScreen {
     // The tracked blit hashes the buffer into the frame CRC, so endFrame()
     // pushes to the panel exactly when the page's pixels changed — including
     // a mid-build tick where the page appears under an unchanged footer.
-    // Dark mode inverts ink at the blit (the engine lays out black-on-white).
-    gx.drawFrameRawTracked(fb, gx.isDarkMode());
+    // Ink inverts for Meck's dark mode XOR the reader's own Night Mode (the
+    // engine always lays out black-on-white).
+    gx.drawFrameRawTracked(fb, gx.isDarkMode() ^ _nightMode);
     hal.clearDirty();
   }
 
@@ -1046,6 +1230,7 @@ public:
 
   int render(DisplayDriver& d) override {
     GxEPDDisplay& gx = static_cast<GxEPDDisplay&>(d);
+    if (_ready && _mode == Mode::HELP) return renderHelp(gx);
     if (_ready && _mode == Mode::PICKING) return renderPicker(gx);
     if (_ready && _mode == Mode::NAV) return renderNavList(gx);
     if (!_ready || !_section) {
@@ -1073,14 +1258,23 @@ public:
       _pageLinks.clear();
     }
     updateBookmarkFlag();
-    char footer[64];
-    snprintf(footer, sizeof(footer), "%s%d/%u  ch %d/%d  %dpt%s", _curPageBookmarked ? "# " : "",
-             _section->currentPage + 1, (unsigned)_section->estimatedTotalPages(), _spine + 1,
-             _epub ? _epub->getSpineItemsCount() : 0, CROSSPOINT_FONT_SIZES[_fontIdx],
-             _section->isBuilding() ? " ..." : "");
-    // Footer via the engine (orientation-aware; 6pt line fits the reserved
-    // strip below the viewport in both portrait and landscape).
-    _renderer->drawText(6, CROSSPOINT_MARGIN, _renderer->getScreenHeight() - _renderer->getLineHeight(6) - 1, footer, true);
+    // Status line mirroring upstream drawStatusBar: book title on the left,
+    // "<bookmark#> page/chapterTotal  book%  <building...>" on the right.
+    const int pageCount = _section->estimatedTotalPages();
+    const float frac = pageCount > 0 ? (float)_section->currentPage / (float)pageCount : 0.0f;
+    const int bookPercent = _epub ? (int)(_epub->calculateProgress(_spine, frac) * 100.0f + 0.5f) : 0;
+    char stats[48];
+    snprintf(stats, sizeof(stats), "%s%d/%u  %d%%%s", _curPageBookmarked ? "# " : "", _section->currentPage + 1,
+             (unsigned)pageCount, bookPercent, _section->isBuilding() ? " ..." : "");
+    const int screenW = _renderer->getScreenWidth();
+    const int footerY = _renderer->getScreenHeight() - _renderer->getLineHeight(6) - 1;
+    const int statsW = _renderer->getTextWidth(6, stats);
+    const int titleMax = screenW - 2 * CROSSPOINT_MARGIN - statsW - 10;
+    if (_epub && titleMax > 20) {
+      const std::string title = _renderer->truncatedText(6, _epub->getTitle().c_str(), titleMax);
+      _renderer->drawText(6, CROSSPOINT_MARGIN, footerY, title.c_str(), true);
+    }
+    _renderer->drawText(6, screenW - CROSSPOINT_MARGIN - statsW, footerY, stats, true);
     blit(gx);
     // Fast cadence only while a build is actually running (isBuildComplete is
     // never set for cache-served sections; keying on it would re-render a
@@ -1092,11 +1286,22 @@ public:
 
 private:
   bool handleInputInner(char c) {
+    if (_mode == Mode::HELP) {
+      _mode = _helpReturn;  // any key or tap dismisses help
+      return true;
+    }
+    if (_ready && c == '?' && (_mode == Mode::READING || _mode == Mode::PICKING)) {
+      _helpReturn = _mode;
+      _mode = Mode::HELP;
+      return true;
+    }
     if (_ready && _mode == Mode::NAV) {
       if (c == KEY_CANCEL || c == 'q') {
-        // Option sublists back out to the menu (matching upstream's popups);
+        // Option sublists back out one level (matching upstream's popups);
         // everything else closes back to the page.
-        if (_navKind == NavKind::FONT || _navKind == NavKind::ORIENT) {
+        if (_navKind == NavKind::FONT || _navKind == NavKind::SPACING || _navKind == NavKind::ALIGN) {
+          openTextSettingsMenu();
+        } else if (_navKind == NavKind::ORIENT || _navKind == NavKind::TEXTMENU) {
           openReaderMenu();
         } else {
           _mode = Mode::READING;
@@ -1118,8 +1323,22 @@ private:
           case NavKind::TOC:
             followNavItem(_navItems[_navCursor]);
             break;
+          case NavKind::TEXTMENU:
+            _textMenuCursor = _navCursor;  // restored on return to this submenu
+            performMenuAction(_navActions[_navCursor]);
+            break;
           case NavKind::MENU:
             performMenuAction(_navActions[_navCursor]);
+            break;
+          case NavKind::SPACING:
+            _lineSpacing = (uint8_t)_navActions[_navCursor];
+            applySpecChangeKeepingPosition();
+            _mode = Mode::READING;
+            break;
+          case NavKind::ALIGN:
+            _alignment = (uint8_t)_navActions[_navCursor];
+            applySpecChangeKeepingPosition();
+            _mode = Mode::READING;
             break;
           case NavKind::BOOKMARKS:
             if (_navActions[_navCursor] < (int)_bookmarks.size()) {
@@ -1146,17 +1365,13 @@ private:
             for (int i = 0; i < CROSSPOINT_FONT_SIZE_COUNT; i++) {
               if (CROSSPOINT_FONT_SIZES[i] == size) _fontIdx = i;
             }
-            applySpecGeometry();
-            openSpine(_spine, 0);
-            markNav();
+            applySpecChangeKeepingPosition();
             _mode = Mode::READING;
             break;
           }
           case NavKind::ORIENT:
             _orient = (uint8_t)_navActions[_navCursor];
-            applySpecGeometry();
-            openSpine(_spine, 0);
-            markNav();
+            applySpecChangeKeepingPosition();
             _mode = Mode::READING;
             break;
         }
@@ -1284,22 +1499,15 @@ private:
     }
     if (c == 'r') {
       // Cycle reading orientation: portrait -> landscape -> landscape flipped.
-      // The viewport swap changes the spec, which invalidates the section
-      // cache and relayouts naturally (portrait <-> landscape only; the two
-      // landscape directions share a layout).
+      // The spec change relayouts; the visible-text offset keeps the position.
       _orient = (_orient + 1) % 3;
-      applySpecGeometry();
-      openSpine(_spine, 0);
-      markNav();
+      applySpecChangeKeepingPosition();
       return true;
     }
     if (c == 'f') {
-      // Cycle reader font size. The section cache is keyed on every spec
-      // field, so the size change forces a natural relayout/rebuild.
+      // Cycle reader font size; position is kept across the relayout.
       _fontIdx = (_fontIdx + 1) % CROSSPOINT_FONT_SIZE_COUNT;
-      applySpecGeometry();
-      openSpine(_spine, 0);
-      markNav();
+      applySpecChangeKeepingPosition();
       return true;
     }
     if (c == 'c') {

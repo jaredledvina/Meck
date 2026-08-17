@@ -1690,18 +1690,20 @@ static void lastHeardToggleContact() {
     if (ui_task.isOnCrosspointReader()) {
       if (ui_task.crosspointReaderPicking()) {
         // Swipe along the list's logical vertical axis scrolls it (content
-        // follows the finger). In landscape the logical vertical axis lies on
-        // the panel's physical X (orientation 1: logical-up = physical-right).
+        // follows the finger); a swipe across it backs out one level, so
+        // touch-only use never dead-ends inside a list. In landscape the
+        // logical vertical axis lies on the panel's physical X (orientation
+        // 1: logical-up = physical-right).
         switch (ui_task.crosspointReaderOrientation()) {
           case 1:
             if (horizontal) return (dx > 0) ? 's' : 'w';
-            return 0;
+            return 'q';
           case 2:
             if (horizontal) return (dx < 0) ? 's' : 'w';
-            return 0;
+            return 'q';
           default:
             if (!horizontal) return (dy < 0) ? 's' : 'w';
-            return 0;
+            return 'q';
         }
       }
       // Swipe toward the logical left = next page; a downward swipe (along the
