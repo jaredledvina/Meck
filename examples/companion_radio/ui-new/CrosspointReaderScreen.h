@@ -111,11 +111,21 @@ class CrosspointReaderScreen : public UIScreen {
   int _navCursor = 0;
   const char* _navTitle = "";
   // What the NAV list currently shows, so Enter dispatches correctly.
-  enum class NavKind { LINKS, TOC, MENU, FONT, ORIENT, BOOKMARKS };
+  enum class NavKind { LINKS, TOC, MENU, FONT, ORIENT, BOOKMARKS, PERCENT, EOB };
   NavKind _navKind = NavKind::LINKS;
   // Reader-menu actions (upstream EpubReaderMenuActivity's entry set, reduced
   // to what this port implements).
-  enum MenuAction { MA_CHAPTERS, MA_FOOTNOTES, MA_BOOKMARKS, MA_TOGGLE_BOOKMARK, MA_TEXT, MA_ORIENT, MA_CACHE, MA_HOME };
+  enum MenuAction {
+    MA_CHAPTERS,
+    MA_FOOTNOTES,
+    MA_BOOKMARKS,
+    MA_TOGGLE_BOOKMARK,
+    MA_TEXT,
+    MA_ORIENT,
+    MA_PERCENT,
+    MA_CACHE,
+    MA_HOME
+  };
   std::vector<int> _navActions;
 
   // Bookmarks (upstream-compatible JSON sidecars; see CrosspointBookmarks.h).
@@ -207,6 +217,116 @@ class CrosspointReaderScreen : public UIScreen {
       markNav();
     }
     _mode = Mode::READING;
+  }
+
+  // Go-to-percent jump in flight: the in-spine fraction applies once layout
+  // is complete (a fraction of a moving watermark would land wrong).
+  float _pendingPercentFrac = -1.0f;
+
+  // Ported from upstream EpubReaderActivity::jumpToPercent (byte-cumulative
+  // spine walk; the fractional remainder maps to a page after the build).
+  void jumpToPercent(int percent) {
+    if (!_epub) return;
+    const size_t bookSize = _epub->getBookSize();
+    if (bookSize == 0) return;
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    size_t targetSize =
+        (bookSize / 100) * static_cast<size_t>(percent) + (bookSize % 100) * static_cast<size_t>(percent) / 100;
+    if (percent >= 100) targetSize = bookSize - 1;
+    const int spineCount = _epub->getSpineItemsCount();
+    if (spineCount == 0) return;
+    int targetSpine = spineCount - 1;
+    size_t prevCumulative = 0;
+    for (int i = 0; i < spineCount; i++) {
+      const size_t cumulative = _epub->getCumulativeSpineItemSize(i);
+      if (targetSize <= cumulative) {
+        targetSpine = i;
+        prevCumulative = (i > 0) ? _epub->getCumulativeSpineItemSize(i - 1) : 0;
+        break;
+      }
+    }
+    const size_t cumulative = _epub->getCumulativeSpineItemSize(targetSpine);
+    const size_t spineSize = (cumulative > prevCumulative) ? (cumulative - prevCumulative) : 0;
+    float frac = (spineSize == 0) ? 0.0f : (float)(targetSize - prevCumulative) / (float)spineSize;
+    if (frac < 0.0f) frac = 0.0f;
+    if (frac > 1.0f) frac = 1.0f;
+    pushPosition();
+    _pendingAnchor.clear();
+    _pendingOffset = -1;
+    if (openSpine(targetSpine, 0)) {
+      _pendingPercentFrac = frac;
+      tryResolvePendingPercent();
+      markNav();
+    }
+    _mode = Mode::READING;
+  }
+
+  void tryResolvePendingPercent() {
+    if (_pendingPercentFrac < 0.0f || !_section || _section->isBuilding()) return;
+    if (_section->pageCount > 0) {
+      int page = (int)(_pendingPercentFrac * (float)(_section->pageCount - 1) + 0.5f);
+      if (page < 0) page = 0;
+      if (page >= _section->pageCount) page = _section->pageCount - 1;
+      _section->currentPage = page;
+      markNav();
+    }
+    _pendingPercentFrac = -1.0f;
+  }
+
+  void openPercentList() {
+    if (!_epub || !_section) return;
+    _navItems.clear();
+    _navActions.clear();
+    const int pageCount = _section->estimatedTotalPages();
+    const float frac = pageCount > 0 ? (float)_section->currentPage / (float)pageCount : 0.0f;
+    const int currentPercent = (int)(_epub->calculateProgress(_spine, frac) * 100.0f + 0.5f);
+    for (int p = 0; p <= 100; p += 5) {
+      char label[16];
+      snprintf(label, sizeof(label), "%d%%", p);
+      NavItem item;
+      item.label = label;
+      item.spineIdx = -1;
+      _navItems.push_back(item);
+      _navActions.push_back(p);
+    }
+    _navTitle = "Go to Percent";
+    _navKind = NavKind::PERCENT;
+    _navCursor = (currentPercent + 2) / 5;
+    if (_navCursor > 20) _navCursor = 20;
+    _mode = Mode::NAV;
+  }
+
+  // Upstream's end-of-book screen: continue with another book, or go home.
+  void openEndOfBook() {
+    _navItems.clear();
+    _navActions.clear();
+    for (int i = 0; i < (int)_books.size(); i++) {
+      if (i == _cursor) continue;  // the book that just ended
+      NavItem item;
+      item.label = bookLabel(_books[i]);
+      item.spineIdx = -1;
+      _navItems.push_back(item);
+      _navActions.push_back(i);
+    }
+    {
+      NavItem item;
+      item.label = "Book list";
+      item.spineIdx = -1;
+      _navItems.push_back(item);
+      _navActions.push_back(-1);
+    }
+    {
+      NavItem item;
+      item.label = "Stay here";
+      item.spineIdx = -1;
+      _navItems.push_back(item);
+      _navActions.push_back(-2);
+    }
+    _navTitle = "End of Book";
+    _navKind = NavKind::EOB;
+    _navCursor = 0;
+    _mode = Mode::NAV;
   }
 
   // Resolve a pending visible-text-offset jump once layout has reached it.
@@ -640,6 +760,7 @@ class CrosspointReaderScreen : public UIScreen {
     addMenuEntry(_curPageBookmarked ? "Remove Bookmark" : "Toggle Bookmark", MA_TOGGLE_BOOKMARK);
     addMenuEntry("Text Settings", MA_TEXT);
     addMenuEntry("Orientation", MA_ORIENT);
+    addMenuEntry("Go to Percent", MA_PERCENT);
     addMenuEntry("Go Home", MA_HOME);
     addMenuEntry("Delete Cache", MA_CACHE);
     _navTitle = "Menu";
@@ -702,6 +823,9 @@ class CrosspointReaderScreen : public UIScreen {
       case MA_TOGGLE_BOOKMARK:
         toggleBookmark();
         _mode = Mode::READING;
+        break;
+      case MA_PERCENT:
+        openPercentList();
         break;
       case MA_TEXT:
         openFontList();
@@ -914,6 +1038,7 @@ public:
     }
     tryResolvePendingAnchor();
     tryResolvePendingOffset();
+    tryResolvePendingPercent();
     if (_resumeDirty && millis() - _lastNavMs > 1500 && (!_section || !_section->isBuilding())) {
       flushResume();
     }
@@ -1001,6 +1126,21 @@ private:
               jumpToBookmark(_bookmarks[_navActions[_navCursor]]);
             }
             break;
+          case NavKind::PERCENT:
+            jumpToPercent(_navActions[_navCursor]);
+            break;
+          case NavKind::EOB: {
+            const int action = _navActions[_navCursor];
+            if (action >= 0) {
+              if (openBookAt(action)) markNav();
+            } else if (action == -1) {
+              _mode = Mode::PICKING;
+              resetMarquee();
+            } else {
+              _mode = Mode::READING;
+            }
+            break;
+          }
           case NavKind::FONT: {
             const int size = _navActions[_navCursor];
             for (int i = 0; i < CROSSPOINT_FONT_SIZE_COUNT; i++) {
@@ -1119,12 +1259,16 @@ private:
       if (_section->currentPage + 1 < _section->pageCount) {
         _section->currentPage++;
         markNav();
-      } else if (!_section->isBuilding() && openSpine(_spine + 1, 0)) {
+      } else if (!_section->isBuilding()) {
         // Advance to the next chapter only once this section's layout is
         // settled. isBuilding() (not isBuildComplete()) is the right gate: a
         // section served from cache never runs a build, so its "complete"
         // flag stays false forever.
-        markNav();
+        if (_epub && _spine + 1 >= _epub->getSpineItemsCount()) {
+          openEndOfBook();  // turned past the last page of the last chapter
+        } else if (openSpine(_spine + 1, 0)) {
+          markNav();
+        }
       }
       return true;
     }
