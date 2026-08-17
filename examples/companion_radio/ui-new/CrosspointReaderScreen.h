@@ -76,7 +76,7 @@
 
 #define CROSSPOINT_MARGIN 8
 
-static constexpr int CROSSPOINT_FONT_SIZES[] = {9, 10, 12, 8, 7, 6};  // 'f' cycle order; default 9pt
+static constexpr int CROSSPOINT_FONT_SIZES[] = {6, 7, 8, 9, 10, 12};  // 'f' cycle order; default 6pt
 static constexpr int CROSSPOINT_FONT_SIZE_COUNT = 6;
 
 class CrosspointReaderScreen : public UIScreen {
@@ -131,6 +131,7 @@ class CrosspointReaderScreen : public UIScreen {
     MA_NIGHT,
     MA_ORIENT,
     MA_PERCENT,
+    MA_LIST,
     MA_CACHE,
     MA_HOME,
     // Text Settings submenu rows
@@ -457,8 +458,17 @@ class CrosspointReaderScreen : public UIScreen {
   static constexpr const char* CROSSPOINT_RESUME_PATH = "/books/.crosspoint/resume.bin";
   static constexpr const char* CROSSPOINT_RESUME_TMP = "/books/.crosspoint/resume.tmp";
 
-  void saveResume() {
-    if (!_epub) return;
+  // Per-book position sidecar path (same flattening as bookmark files).
+  static std::string positionPathFor(const std::string& bookPath) {
+    std::string name = std::string(bookPath).erase(0, 1);
+    std::replace(name.begin(), name.end(), '/', '_');
+    std::replace(name.begin(), name.end(), '\\', '_');
+    const size_t lastDot = name.find_last_of('.');
+    if (lastDot != std::string::npos) name.erase(lastDot);
+    return std::string("/books/.crosspoint/positions/") + name + ".bin";
+  }
+
+  CrosspointResume buildResumeRecord() const {
     CrosspointResume r = {};
     r.magic = CROSSPOINT_RESUME_MAGIC;
     r.version = 2;
@@ -466,17 +476,46 @@ class CrosspointReaderScreen : public UIScreen {
     r.landscape = _orient;  // 0/1/2 orientation mode
     r.spine = _spine;
     r.page = _section ? _section->currentPage : 0;
-    strncpy(r.bookPath, _epub->getPath().c_str(), sizeof(r.bookPath) - 1);
+    if (_epub) strncpy(r.bookPath, _epub->getPath().c_str(), sizeof(r.bookPath) - 1);
     r.lineSpacing = _lineSpacing;
     r.alignment = _alignment;
     r.extraParaSpacing = _extraParaSpacing ? 1 : 0;
     r.hyphenation = _hyphenation ? 1 : 0;
     r.nightMode = _nightMode ? 1 : 0;
+    return r;
+  }
+
+  static bool writeRecord(const char* path, const CrosspointResume& r) {
+    HalFile f;
+    if (!Storage.openFileForWrite("CPR", path, f)) return false;
+    const bool ok = f.write(&r, sizeof(r)) == sizeof(r);
+    f.close();
+    return ok;
+  }
+
+  static bool readRecord(const char* path, CrosspointResume& r) {
+    if (!Storage.exists(path)) return false;
+    HalFile f;
+    if (!Storage.openFileForRead("CPR", path, f)) return false;
+    const int got = f.read(&r, sizeof(r));
+    f.close();
+    return got == (int)sizeof(r) && r.magic == CROSSPOINT_RESUME_MAGIC && r.version == 2 && r.spine >= 0 &&
+           r.spine < 32767 && r.page >= 0 && r.page < 65535;
+  }
+
+  // Persist the reading state twice: a per-book position sidecar (positions
+  // are per book and never overwritten by reading something else) and the
+  // global record (typography prefs + which book to reopen on launch).
+  void saveResume() {
+    if (!_epub) return;
+    const CrosspointResume r = buildResumeRecord();
     _cachedResumeChecked = false;  // picker's cached copy is now stale
-    // Write-then-rename so a brown-out mid-write can't truncate the only copy.
-    // FATFS rename fails when the destination exists, so the old record is
-    // removed first; loadResume() falls back to the tmp file to cover a power
-    // cut in the remove-to-rename window.
+    Storage.mkdir("/books/.crosspoint/positions/");
+    writeRecord(positionPathFor(std::string(_epub->getPath())).c_str(), r);
+    // Global record: write-then-rename so a brown-out mid-write can't truncate
+    // the only copy. FATFS rename fails when the destination exists, so the
+    // old record is removed first; loadResumeRecord() falls back to the tmp
+    // file to cover a power cut in the remove-to-rename window.
     HalFile f;
     if (Storage.openFileForWrite("CPR", CROSSPOINT_RESUME_TMP, f)) {
       const bool ok = f.write(&r, sizeof(r)) == sizeof(r);
@@ -652,23 +691,17 @@ class CrosspointReaderScreen : public UIScreen {
     ImageBlock::setExtractor(_epub.get(), [](void* ctx, const char* src, const char* dest) {
       return static_cast<Epub*>(ctx)->extractItemToFile(src, dest);
     });
-    // Resume where the last session left off (same book only).
+    // Restore this book's own saved position (per-book sidecar; falls back to
+    // the global record when it names this book -- the pre-sidecar migration
+    // path). Typography prefs are global and already applied.
     CrosspointResume r;
-    if (loadResume(path.c_str(), r)) {
-      _fontIdx = r.fontIdx < CROSSPOINT_FONT_SIZE_COUNT ? r.fontIdx : 0;
-      _orient = r.landscape <= 2 ? r.landscape : 0;
-      _lineSpacing = r.lineSpacing <= 3 ? r.lineSpacing : 1;
-      _alignment = r.alignment <= 4 ? r.alignment : 0;
-      _extraParaSpacing = r.extraParaSpacing != 0;
-      _hyphenation = r.hyphenation != 0;
-      _nightMode = r.nightMode != 0;
-      applySpecGeometry();
-      if (openSpine(r.spine, r.page)) {
-        _mode = Mode::READING;
-        return true;
-      }
-      // fall through to the book's start if the saved spine is gone
+    bool havePos = readRecord(positionPathFor(std::string(path.c_str())).c_str(), r) && resumeMatches(r, path.c_str());
+    if (!havePos) havePos = loadResume(path.c_str(), r);
+    if (havePos && openSpine(r.spine, r.page)) {
+      _mode = Mode::READING;
+      return true;
     }
+    // No saved position (or its spine is gone): start at the book's text.
     const int start = _epub->getSpineIndexForTextReference();
     if (!openSpine(start >= 0 ? start : 0, 0)) return false;
     _mode = Mode::READING;
@@ -813,6 +846,7 @@ class CrosspointReaderScreen : public UIScreen {
     addMenuEntry(_nightMode ? "Night Mode: On" : "Night Mode: Off", MA_NIGHT);
     addMenuEntry("Orientation", MA_ORIENT);
     addMenuEntry("Go to Percent", MA_PERCENT);
+    addMenuEntry("Book List", MA_LIST);
     addMenuEntry("Go Home", MA_HOME);
     addMenuEntry("Delete Cache", MA_CACHE);
     _navTitle = "Menu";
@@ -987,15 +1021,17 @@ class CrosspointReaderScreen : public UIScreen {
         }
         _mode = Mode::READING;
         break;
+      case MA_LIST:
+        flushResume();
+        scanBooks();
+        if (_cursor >= (int)_books.size()) _cursor = 0;
+        _mode = Mode::PICKING;
+        resetMarquee();
+        break;
       case MA_HOME:
         flushResume();
-        if (pickerRowCount() > 1) {
-          _mode = Mode::PICKING;
-          resetMarquee();
-        } else if (_exitCb) {
-          _mode = Mode::READING;
-          _exitCb();
-        }
+        _mode = Mode::READING;
+        if (_exitCb) _exitCb();
         break;
     }
   }
@@ -1026,7 +1062,7 @@ class CrosspointReaderScreen : public UIScreen {
         "[ ] chapter   b back-jump",
         "enter or center tap = menu",
         "t toc  l links  f size  r rotate",
-        "q back/exit   ? this help",
+        "q home   o book list   ? help",
         "lists: w/s move, enter, q back",
         "swipe across a list = back",
     };
@@ -1191,10 +1227,20 @@ public:
       return;
     }
     _ready = true;
-    // Straight back into the last-read book when it still exists; otherwise a
-    // lone book opens directly and anything more shows the picker.
+    // Typography/orientation prefs are global: restore them from the last-read
+    // record before any book opens, then go straight back into that book at
+    // its own saved position; otherwise a lone book opens directly and
+    // anything more shows the picker.
     CrosspointResume r;
     if (loadResumeRecord(r)) {
+      _fontIdx = r.fontIdx < CROSSPOINT_FONT_SIZE_COUNT ? r.fontIdx : 0;
+      _orient = r.landscape <= 2 ? r.landscape : 0;
+      _lineSpacing = r.lineSpacing <= 3 ? r.lineSpacing : 1;
+      _alignment = r.alignment <= 4 ? r.alignment : 0;
+      _extraParaSpacing = r.extraParaSpacing != 0;
+      _hyphenation = r.hyphenation != 0;
+      _nightMode = r.nightMode != 0;
+      applySpecGeometry();
       for (int i = 0; i < (int)_books.size(); i++) {
         if (resumeMatches(r, _books[i].c_str())) {
           if (openBookAt(i)) return;
@@ -1426,23 +1472,21 @@ private:
       return false;
     }
     if (c == KEY_CANCEL || c == 'q') {
-      // Upstream convention: Back first restores the position a followed
-      // footnote/TOC jump left from; only with an empty stack does it leave
-      // the book.
-      if (_posDepth > 0 && _section) {
-        _posDepth--;
-        _pendingAnchor.clear();
-        if (openSpine(_posStack[_posDepth].spine, _posStack[_posDepth].page)) markNav();
-        return true;
-      }
-      flushResume();  // persist position before leaving the book
-      // With more than one list entry on the card, 'q' backs out to the list.
-      if (_ready && pickerRowCount() > 1) {
-        _mode = Mode::PICKING;
-        resetMarquee();
-        return true;
-      }
+      // Quit straight to the home screen; the position is flushed first so
+      // nothing is ever lost. ('b' remains the jump-back for followed links —
+      // q deliberately does NOT pop that stack: popping on exit used to save
+      // a stale stacked position over the real one.)
+      flushResume();
       if (_exitCb) _exitCb();
+      return true;
+    }
+    if (c == 'o') {
+      // Straight to the book list (fresh scan; the card may have changed).
+      flushResume();
+      scanBooks();
+      if (_cursor >= (int)_books.size()) _cursor = 0;
+      _mode = Mode::PICKING;
+      resetMarquee();
       return true;
     }
     if (!_ready || !_section) return false;
