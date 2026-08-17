@@ -1286,14 +1286,27 @@ static void lastHeardToggleContact() {
       if (ui_task.crosspointReaderPicking()) {
         return '\r';  // tap opens the selected book (swipe moves the cursor)
       }
-      // Tap the leading third of the reading direction = previous page.
-      // Orientation 1 (engine Portrait, 90 degrees): logical-left = physical
-      // bottom (verified on device); orientation 2 is its 180-degree flip.
+      // Upstream Xteink tap zones: outer thirds of the reading direction turn
+      // pages (leading = previous), and the center third (both axes) opens the
+      // reader menu. Orientation 1 (engine Portrait, 90 degrees): logical-left
+      // = physical bottom (verified on device); orientation 2 is its flip.
+      // Logical coordinates (lx along reading width, ly down the page):
+      int16_t lx, ly, lw, lh;
       switch (ui_task.crosspointReaderOrientation()) {
-        case 1: return (y > 213) ? 'p' : 'n';
-        case 2: return (y < 107) ? 'p' : 'n';
-        default: return (x < 80) ? 'p' : 'n';
+        case 1:
+          lx = 319 - y; ly = 239 - x; lw = 320; lh = 240;
+          break;
+        case 2:
+          lx = y; ly = x; lw = 320; lh = 240;
+          break;
+        default:
+          lx = x; ly = y; lw = 240; lh = 320;
+          break;
       }
+      if (lx < lw / 3) return 'p';
+      if (lx >= lw - lw / 3) return 'n';
+      if (ly >= lh / 3 && ly < lh - lh / 3) return '\r';  // center: reader menu
+      return 0;
     }
 #endif
 

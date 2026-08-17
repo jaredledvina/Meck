@@ -109,6 +109,13 @@ class CrosspointReaderScreen : public UIScreen {
   std::vector<NavItem> _navItems;
   int _navCursor = 0;
   const char* _navTitle = "";
+  // What the NAV list currently shows, so Enter dispatches correctly.
+  enum class NavKind { LINKS, TOC, MENU, FONT, ORIENT };
+  NavKind _navKind = NavKind::LINKS;
+  // Reader-menu actions (upstream EpubReaderMenuActivity's entry set, reduced
+  // to what this port implements).
+  enum MenuAction { MA_CHAPTERS, MA_FOOTNOTES, MA_TEXT, MA_ORIENT, MA_CACHE, MA_HOME };
+  std::vector<int> _navActions;
   // Links present on the currently rendered page (captured during render).
   std::vector<FootnoteEntry> _pageLinks;
   // Anchor jump in flight: resolved as soon as the section's layout knows it.
@@ -463,6 +470,7 @@ class CrosspointReaderScreen : public UIScreen {
   void openLinksList() {
     if (_pageLinks.empty()) return;
     _navItems.clear();
+    _navActions.clear();
     for (const auto& fn : _pageLinks) {
       NavItem item;
       item.label = fn.number[0] ? String(fn.number) : String(fn.href);
@@ -470,7 +478,8 @@ class CrosspointReaderScreen : public UIScreen {
       item.spineIdx = -1;
       _navItems.push_back(item);
     }
-    _navTitle = "Links";
+    _navTitle = "Footnotes";  // upstream's name for the page-link list
+    _navKind = NavKind::LINKS;
     _navCursor = 0;
     _mode = Mode::NAV;
   }
@@ -478,6 +487,7 @@ class CrosspointReaderScreen : public UIScreen {
   void openTocList() {
     if (!_epub || _epub->getTocItemsCount() == 0) return;
     _navItems.clear();
+    _navActions.clear();
     const int n = _epub->getTocItemsCount();
     for (int i = 0; i < n && i < 200; i++) {
       const auto toc = _epub->getTocItem(i);
@@ -490,9 +500,113 @@ class CrosspointReaderScreen : public UIScreen {
       item.anchor = toc.anchor.c_str();
       _navItems.push_back(item);
     }
-    _navTitle = "Contents";
+    _navTitle = "Select Chapter";  // upstream menu wording
+    _navKind = NavKind::TOC;
     _navCursor = 0;
     _mode = Mode::NAV;
+  }
+
+  void addMenuEntry(const char* label, MenuAction action) {
+    NavItem item;
+    item.label = label;
+    item.spineIdx = -1;
+    _navItems.push_back(item);
+    _navActions.push_back(action);
+  }
+
+  // The reader menu, mirroring upstream EpubReaderMenuActivity's entry order
+  // (entries this port doesn't implement are omitted).
+  void openReaderMenu() {
+    _navItems.clear();
+    _navActions.clear();
+    if (_epub && _epub->getTocItemsCount() > 0) addMenuEntry("Select Chapter", MA_CHAPTERS);
+    if (!_pageLinks.empty()) addMenuEntry("Footnotes", MA_FOOTNOTES);
+    addMenuEntry("Text Settings", MA_TEXT);
+    addMenuEntry("Orientation", MA_ORIENT);
+    addMenuEntry("Go Home", MA_HOME);
+    addMenuEntry("Delete Cache", MA_CACHE);
+    _navTitle = "Menu";
+    _navKind = NavKind::MENU;
+    _navCursor = 0;
+    _mode = Mode::NAV;
+  }
+
+  void openFontList() {
+    _navItems.clear();
+    _navActions.clear();
+    // Present sizes in ascending order; map back to the cycle array on select.
+    static constexpr int ASCENDING[] = {6, 7, 8, 9, 10, 12};
+    for (int i = 0; i < CROSSPOINT_FONT_SIZE_COUNT; i++) {
+      char label[24];
+      snprintf(label, sizeof(label), "%d pt%s", ASCENDING[i],
+               ASCENDING[i] == CROSSPOINT_FONT_SIZES[_fontIdx] ? "  *" : "");
+      NavItem item;
+      item.label = label;
+      item.spineIdx = -1;
+      _navItems.push_back(item);
+      _navActions.push_back(ASCENDING[i]);
+      if (ASCENDING[i] == CROSSPOINT_FONT_SIZES[_fontIdx]) _navCursor = i;
+    }
+    _navTitle = "Text Settings";
+    _navKind = NavKind::FONT;
+    _mode = Mode::NAV;
+  }
+
+  void openOrientList() {
+    _navItems.clear();
+    _navActions.clear();
+    static const char* NAMES[] = {"Portrait", "Landscape", "Landscape flipped"};
+    for (int i = 0; i < 3; i++) {
+      String label = NAMES[i];
+      if (i == _orient) label += "  *";
+      NavItem item;
+      item.label = label;
+      item.spineIdx = -1;
+      _navItems.push_back(item);
+      _navActions.push_back(i);
+    }
+    _navTitle = "Orientation";
+    _navKind = NavKind::ORIENT;
+    _navCursor = _orient;
+    _mode = Mode::NAV;
+  }
+
+  void performMenuAction(int action) {
+    switch (action) {
+      case MA_CHAPTERS:
+        openTocList();
+        break;
+      case MA_FOOTNOTES:
+        openLinksList();
+        break;
+      case MA_TEXT:
+        openFontList();
+        break;
+      case MA_ORIENT:
+        openOrientList();
+        break;
+      case MA_CACHE:
+        if (_epub) {
+          const int spine = _spine;
+          _section.reset();
+          _epub->clearCache();
+          _epub->setupCacheDir();
+          openSpine(spine, 0);
+          markNav();
+        }
+        _mode = Mode::READING;
+        break;
+      case MA_HOME:
+        flushResume();
+        if (pickerRowCount() > 1) {
+          _mode = Mode::PICKING;
+          resetMarquee();
+        } else if (_exitCb) {
+          _mode = Mode::READING;
+          _exitCb();
+        }
+        break;
+    }
   }
 
   // Nav list: same visual language as the book list, no marquee/star.
@@ -729,7 +843,13 @@ private:
   bool handleInputInner(char c) {
     if (_ready && _mode == Mode::NAV) {
       if (c == KEY_CANCEL || c == 'q') {
-        _mode = Mode::READING;
+        // Option sublists back out to the menu (matching upstream's popups);
+        // everything else closes back to the page.
+        if (_navKind == NavKind::FONT || _navKind == NavKind::ORIENT) {
+          openReaderMenu();
+        } else {
+          _mode = Mode::READING;
+        }
         return true;
       }
       if ((c == KEY_UP || c == 'w') && _navCursor > 0) {
@@ -741,7 +861,34 @@ private:
         return true;
       }
       if (c == KEY_ENTER || c == KEY_SELECT || c == KEY_RIGHT) {
-        if (_navCursor < (int)_navItems.size()) followNavItem(_navItems[_navCursor]);
+        if (_navCursor >= (int)_navItems.size()) return true;
+        switch (_navKind) {
+          case NavKind::LINKS:
+          case NavKind::TOC:
+            followNavItem(_navItems[_navCursor]);
+            break;
+          case NavKind::MENU:
+            performMenuAction(_navActions[_navCursor]);
+            break;
+          case NavKind::FONT: {
+            const int size = _navActions[_navCursor];
+            for (int i = 0; i < CROSSPOINT_FONT_SIZE_COUNT; i++) {
+              if (CROSSPOINT_FONT_SIZES[i] == size) _fontIdx = i;
+            }
+            applySpecGeometry();
+            openSpine(_spine, 0);
+            markNav();
+            _mode = Mode::READING;
+            break;
+          }
+          case NavKind::ORIENT:
+            _orient = (uint8_t)_navActions[_navCursor];
+            applySpecGeometry();
+            openSpine(_spine, 0);
+            markNav();
+            _mode = Mode::READING;
+            break;
+        }
         return true;
       }
       return false;
@@ -805,7 +952,13 @@ private:
     }
     if (!_ready || !_section) return false;
     if (c == KEY_ENTER || c == KEY_SELECT) {
-      openLinksList();  // no-op when the page has no links
+      // Confirm opens the reader menu, matching the Xteink experience
+      // (center-tap and long-press land here too).
+      openReaderMenu();
+      return true;
+    }
+    if (c == 'l') {
+      openLinksList();  // QWERTY accelerator; no-op when the page has no links
       return true;
     }
     if (c == 't') {
