@@ -375,9 +375,12 @@ class CrosspointReaderScreen : public UIScreen {
   int renderPicker(GxEPDDisplay& gx) {
     _renderer->setOrientation(GfxRenderer::LandscapeCounterClockwise);
     _renderer->clearScreen();
-    _renderer->drawText(10, CROSSPOINT_MARGIN, CROSSPOINT_MARGIN, "Books", true, EpdFontFamily::BOLD);
-    const int rowH = _renderer->getLineHeight(9) + 4;
-    const int listTop = CROSSPOINT_MARGIN + _renderer->getLineHeight(10) + 6;
+    // The list renders in the user's selected reading font, so the picker
+    // matches the book they were just in.
+    const int fontId = _spec.fontId;
+    _renderer->drawText(fontId, CROSSPOINT_MARGIN, CROSSPOINT_MARGIN, "Books", true, EpdFontFamily::BOLD);
+    const int rowH = _renderer->getLineHeight(fontId) + 4;
+    const int listTop = CROSSPOINT_MARGIN + rowH + 2;
     const int maxRows = (320 - listTop - 34) / rowH;
     const int first = (_cursor >= maxRows) ? _cursor - maxRows + 1 : 0;
     // One resume read per render (not per row): only the record's book gets a
@@ -392,6 +395,8 @@ class CrosspointReaderScreen : public UIScreen {
         }
       }
     }
+    const int cursorIndent = _renderer->getTextWidth(fontId, "> ", EpdFontFamily::BOLD);
+    const int rowMaxWidth = 240 - 2 * CROSSPOINT_MARGIN - cursorIndent;
     for (int i = first; i < pickerRowCount() && i - first < maxRows; i++) {
       const int y = listTop + (i - first) * rowH;
       String label;
@@ -401,9 +406,11 @@ class CrosspointReaderScreen : public UIScreen {
       } else {
         label = "TXT files (classic reader)";
       }
-      if (i == _cursor) _renderer->drawText(9, CROSSPOINT_MARGIN, y, ">", true, EpdFontFamily::BOLD);
-      _renderer->drawText(9, CROSSPOINT_MARGIN + 12, y, label.c_str(), true,
-                          i == _cursor ? EpdFontFamily::BOLD : EpdFontFamily::REGULAR);
+      const EpdFontFamily::Style style = i == _cursor ? EpdFontFamily::BOLD : EpdFontFamily::REGULAR;
+      // Long titles ellipsize instead of running off the panel edge.
+      const std::string fitted = _renderer->truncatedText(fontId, label.c_str(), rowMaxWidth, style);
+      if (i == _cursor) _renderer->drawText(fontId, CROSSPOINT_MARGIN, y, ">", true, EpdFontFamily::BOLD);
+      _renderer->drawText(fontId, CROSSPOINT_MARGIN + cursorIndent, y, fitted.c_str(), true, style);
     }
     if (_pickerMsg[0]) {
       _renderer->drawText(6, CROSSPOINT_MARGIN, 320 - 2 * (_renderer->getLineHeight(6) + 1), _pickerMsg, true);
@@ -483,8 +490,10 @@ public:
   void poll() override {
     // Advance an in-progress chapter build a little every loop tick. Pure
     // CPU+SD work, no display involvement -- the mesh loop runs between ticks
-    // and renders stay on their own (slower) cadence.
-    if (_ready && _section && _section->isBuilding() && !_section->isBuildComplete()) {
+    // and renders stay on their own (slower) cadence. Paused while the picker
+    // is up: a grinding build tick per loop iteration starves keyboard/touch
+    // polling and makes list navigation feel seconds-slow.
+    if (_ready && _mode == Mode::READING && _section && _section->isBuilding() && !_section->isBuildComplete()) {
       _section->buildSomeMore(2);
     }
     if (_resumeDirty && millis() - _lastNavMs > 1500 && (!_section || !_section->isBuilding())) {
