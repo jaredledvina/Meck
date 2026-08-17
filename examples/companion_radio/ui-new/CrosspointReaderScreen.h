@@ -18,7 +18,7 @@
 // size, and orientation persist across reboots (/books/.crosspoint/resume.bin).
 //
 // Keys: right/'n'/space = next page, left/'p' = previous page,
-//       ']' / '[' = next / previous chapter (spine item),
+//       shift+'n' / shift+'p' = next / previous chapter (spine item),
 //       'f' = cycle font size, 'r' = toggle sideways reading,
 //       'c' = rebuild this book's cache,
 //       'q' / Esc = book list (multiple books) or exit to home.
@@ -1036,44 +1036,80 @@ class CrosspointReaderScreen : public UIScreen {
     }
   }
 
-  // Help overlay: the tap zones drawn at their real boundaries for the
-  // current orientation, with the key reference underneath. Any key or tap
-  // returns to where '?' was pressed.
+  // Help overlay: a scaled preview of the panel showing where the tap zones
+  // fall in the current orientation, with the key reference in clear space
+  // below it. Any key or tap returns to where '?' was pressed.
+  //
+  // The diagram is deliberately NOT drawn at the zones' real full-screen
+  // boundaries: those borders run the whole height of the panel and print
+  // straight through the key list, which made the overlay unreadable.
   int renderHelp(GxEPDDisplay& gx) {
     applySpecGeometry();
     const int w = _renderer->getScreenWidth();
     const int h = _renderer->getScreenHeight();
     _renderer->clearScreen();
-    const int zw = w / 3;
-    const int zh = h / 3;
-    // Tap zones: outer thirds page-turn, center box = menu.
-    _renderer->drawRect(0, 0, zw, h, true);
-    _renderer->drawRect(w - zw, 0, zw, h, true);
-    _renderer->drawRect(zw, zh, w - 2 * zw, h - 2 * zh, true);
-    _renderer->drawCenteredText(9, zh / 2, "Tap zones", true, EpdFontFamily::BOLD);
-    _renderer->drawText(9, 4, h / 2, "prev", true);
-    const int nextW = _renderer->getTextWidth(9, "next");
-    _renderer->drawText(9, w - nextW - 4, h / 2, "next", true);
-    _renderer->drawCenteredText(9, h / 2, "menu", true);
-    // Key reference across the lower part of the screen (short lines so the
-    // 240px portrait width fits them at 6pt).
+
+    // Key reference: short lines so the 240px portrait width fits them at 6pt.
     static const char* LINES[] = {
         "n/d/s/space next   p/a/w prev",
-        "[ ] chapter   b back-jump",
+        "shift+p/n chapter   b back-jump",
         "enter or center tap = menu",
         "t toc  l links  f size  r rotate",
         "q home   o book list   ? help",
         "lists: w/s move, enter, q back",
         "swipe across a list = back",
     };
+    const int lineCount = (int)(sizeof(LINES) / sizeof(LINES[0]));
     const int lineH = _renderer->getLineHeight(6) + 1;
-    int y = h - 8 - lineH * (int)(sizeof(LINES) / sizeof(LINES[0]));
+    const int keysH = lineH * lineCount;
+    const int titleH = _renderer->getLineHeight(9) + 2;
+    const int topPad = 4;
+    const int gap = 8;
+
+    _renderer->drawCenteredText(9, topPad, "Tap zones", true, EpdFontFamily::BOLD);
+
+    // Mini panel: keep the real aspect ratio so the thirds land where they
+    // actually land, then fit it into whatever height the key list leaves.
+    int diagH = h - keysH - titleH - topPad - gap;
+    int diagW = h > 0 ? diagH * w / h : 0;
+    if (diagW > w - 16) {
+      diagW = w - 16;
+      diagH = w > 0 ? diagW * h / w : 0;
+    }
+    if (diagH >= 40 && diagW >= 40) {
+      const int dx = (w - diagW) / 2;
+      const int dy = topPad + titleH;
+      const int zw = diagW / 3;
+      const int zh = diagH / 3;
+      // Outer thirds page-turn; the center box opens the reader menu. The
+      // middle column's top and bottom thirds are dead zones.
+      _renderer->drawRect(dx, dy, diagW, diagH, true);
+      _renderer->drawRect(dx, dy, zw, diagH, true);
+      _renderer->drawRect(dx + diagW - zw, dy, zw, diagH, true);
+      _renderer->drawRect(dx + zw, dy + zh, diagW - 2 * zw, diagH - 2 * zh, true);
+      // Zone labels, centered in their zone and skipped if the zone is too
+      // narrow to hold them at this diagram size.
+      const int labelY = dy + (diagH - _renderer->getLineHeight(6)) / 2;
+      drawZoneLabel("prev", dx, zw, labelY);
+      drawZoneLabel("next", dx + diagW - zw, zw, labelY);
+      drawZoneLabel("menu", dx + zw, diagW - 2 * zw, labelY);
+    }
+
+    int y = h - keysH - 2;
     for (const char* line : LINES) {
       _renderer->drawText(6, 6, y, line, true);
       y += lineH;
     }
     blit(gx);
     return 60000;
+  }
+
+  // Center a 6pt zone label inside [zoneX, zoneX + zoneW), dropping it when it
+  // would spill past the zone's borders.
+  void drawZoneLabel(const char* label, int zoneX, int zoneW, int y) {
+    const int textW = _renderer->getTextWidth(6, label);
+    if (textW > zoneW - 4) return;
+    _renderer->drawText(6, zoneX + (zoneW - textW) / 2, y, label, true);
   }
 
   // Nav list: same visual language as the book list, no marquee/star.
@@ -1567,11 +1603,14 @@ private:
       }
       return true;
     }
-    if (c == ']') {
+    // Chapter (spine) steps: the shifted siblings of the p/n page keys.
+    // Upstream's '[' and ']' are unreachable here -- neither the T-Deck Pro
+    // nor the Max keymap produces a bracket in any modifier layer.
+    if (c == 'N') {
       if (openSpine(_spine + 1, 0)) markNav();
       return true;
     }
-    if (c == '[') {
+    if (c == 'P') {
       if (openSpine(_spine - 1, 0)) markNav();
       return true;
     }
