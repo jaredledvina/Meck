@@ -96,8 +96,30 @@ class CrosspointReaderScreen : public UIScreen {
 
   // Book picker: shown when /books holds more than one .epub (or after 'q'
   // from a book with others available).
-  enum class Mode { PICKING, READING };
+  enum class Mode { PICKING, READING, NAV };
   Mode _mode = Mode::PICKING;
+
+  // Shared list UI for "links on this page" and the table of contents.
+  struct NavItem {
+    String label;
+    String href;    // set for page links (may carry a #fragment)
+    int spineIdx;   // set (>=0) for TOC entries
+    String anchor;  // TOC fragment
+  };
+  std::vector<NavItem> _navItems;
+  int _navCursor = 0;
+  const char* _navTitle = "";
+  // Links present on the currently rendered page (captured during render).
+  std::vector<FootnoteEntry> _pageLinks;
+  // Anchor jump in flight: resolved as soon as the section's layout knows it.
+  std::string _pendingAnchor;
+  // Jump-back stack for link/TOC navigation ('b' restores).
+  struct SavedPos {
+    int spine;
+    int page;
+  };
+  SavedPos _posStack[4];
+  int _posDepth = 0;
   static constexpr int CROSSPOINT_MAX_BOOKS = 200;
   std::vector<String> _books;  // full paths under /books
   int _cursor = 0;
@@ -389,6 +411,118 @@ class CrosspointReaderScreen : public UIScreen {
     return true;
   }
 
+  // Resolve a pending anchor jump once the section's layout can answer it
+  // (findAnchor covers both the in-progress build and the on-disk map).
+  void tryResolvePendingAnchor() {
+    if (_pendingAnchor.empty() || !_section) return;
+    if (auto pg = _section->findAnchor(_pendingAnchor)) {
+      _section->currentPage = *pg;
+      _pendingAnchor.clear();
+      markNav();
+    } else if (!_section->isBuilding()) {
+      _pendingAnchor.clear();  // fully laid out and still unknown: give up
+    }
+  }
+
+  void pushPosition() {
+    if (_posDepth >= 4 || !_section) return;
+    _posStack[_posDepth++] = {_spine, _section->currentPage};
+  }
+
+  // Follow a link href or TOC entry (mirrors EpubReaderActivity::navigateToHref).
+  void followNavItem(const NavItem& item) {
+    if (!_epub) return;
+    int target;
+    std::string anchor;
+    if (item.spineIdx >= 0) {
+      target = item.spineIdx;
+      anchor = item.anchor.c_str();
+    } else {
+      const std::string hrefStr(item.href.c_str());
+      const auto hashPos = hrefStr.find('#');
+      if (hashPos != std::string::npos && hashPos + 1 < hrefStr.size()) {
+        anchor = hrefStr.substr(hashPos + 1);
+      }
+      const bool sameFile = !hrefStr.empty() && hrefStr[0] == '#';
+      target = sameFile ? _spine : _epub->resolveHrefToSpineIndex(hrefStr);
+      if (target < 0) {
+        snprintf(_status, sizeof(_status), "link target not found");
+        _mode = Mode::READING;
+        return;
+      }
+    }
+    pushPosition();
+    if (openSpine(target, 0)) {
+      _pendingAnchor = std::move(anchor);
+      tryResolvePendingAnchor();
+      markNav();
+    }
+    _mode = Mode::READING;
+  }
+
+  void openLinksList() {
+    if (_pageLinks.empty()) return;
+    _navItems.clear();
+    for (const auto& fn : _pageLinks) {
+      NavItem item;
+      item.label = fn.number[0] ? String(fn.number) : String(fn.href);
+      item.href = fn.href;
+      item.spineIdx = -1;
+      _navItems.push_back(item);
+    }
+    _navTitle = "Links";
+    _navCursor = 0;
+    _mode = Mode::NAV;
+  }
+
+  void openTocList() {
+    if (!_epub || _epub->getTocItemsCount() == 0) return;
+    _navItems.clear();
+    const int n = _epub->getTocItemsCount();
+    for (int i = 0; i < n && i < 200; i++) {
+      const auto toc = _epub->getTocItem(i);
+      NavItem item;
+      // Indent nested levels so chapter/section structure reads at a glance.
+      String pad;
+      for (int l = 0; l < toc.level && l < 4; l++) pad += "  ";
+      item.label = pad + toc.title.c_str();
+      item.spineIdx = toc.spineIndex >= 0 ? toc.spineIndex : 0;
+      item.anchor = toc.anchor.c_str();
+      _navItems.push_back(item);
+    }
+    _navTitle = "Contents";
+    _navCursor = 0;
+    _mode = Mode::NAV;
+  }
+
+  // Nav list: same visual language as the book list, no marquee/star.
+  int renderNavList(GxEPDDisplay& gx) {
+    applySpecGeometry();
+    const int screenW = _renderer->getScreenWidth();
+    const int screenH = _renderer->getScreenHeight();
+    _renderer->clearScreen();
+    const int fontId = _spec.fontId;
+    _renderer->drawText(fontId, CROSSPOINT_MARGIN, CROSSPOINT_MARGIN, _navTitle, true, EpdFontFamily::BOLD);
+    const int rowH = _renderer->getLineHeight(fontId) + 4;
+    const int listTop = CROSSPOINT_MARGIN + rowH + 2;
+    const int maxRows = (screenH - listTop - 34) / rowH;
+    const int first = (_navCursor >= maxRows) ? _navCursor - maxRows + 1 : 0;
+    const int cursorIndent = _renderer->getTextWidth(fontId, "> ", EpdFontFamily::BOLD);
+    const int rowMaxWidth = screenW - 2 * CROSSPOINT_MARGIN - cursorIndent;
+    for (int i = first; i < (int)_navItems.size() && i - first < maxRows; i++) {
+      const int y = listTop + (i - first) * rowH;
+      const EpdFontFamily::Style style = i == _navCursor ? EpdFontFamily::BOLD : EpdFontFamily::REGULAR;
+      const std::string fitted = _renderer->truncatedText(fontId, _navItems[i].label.c_str(), rowMaxWidth, style);
+      if (i == _navCursor) _renderer->drawText(fontId, CROSSPOINT_MARGIN, y, ">", true, EpdFontFamily::BOLD);
+      _renderer->drawText(fontId, CROSSPOINT_MARGIN + cursorIndent, y, fitted.c_str(), true, style);
+    }
+    char footer[64];
+    snprintf(footer, sizeof(footer), "%d/%d  w/s=move  enter=go  q=back", _navCursor + 1, (int)_navItems.size());
+    _renderer->drawText(6, CROSSPOINT_MARGIN, screenH - _renderer->getLineHeight(6) - 1, footer, true);
+    blit(gx);
+    return 60000;
+  }
+
   // Book list: engine-rendered rows, '>' cursor, '*' on the last-read book.
   // Always drawn in portrait (the picker predates any book's orientation).
   int renderPicker(GxEPDDisplay& gx) {
@@ -484,7 +618,8 @@ public:
       : _exitCb(std::move(exitCb)), _legacyTxtCb(std::move(legacyTxtCb)) {}
 
   int orientationMode() const { return _orient; }  // 0 portrait, 1 landscape, 2 flipped
-  bool isPicking() const { return _ready && _mode == Mode::PICKING; }
+  // List-style touch handling applies to every list mode (books, links, TOC).
+  bool isPicking() const { return _ready && _mode != Mode::READING; }
   // Set when enter() finds only .txt books: the caller should route to the
   // classic TXT pager instead of showing this screen.
   bool wantsLegacyTxt() const { return _wantsLegacyTxt; }
@@ -539,6 +674,7 @@ public:
     if (_ready && _mode == Mode::READING && _section && _section->isBuilding() && !_section->isBuildComplete()) {
       _section->buildSomeMore(2);
     }
+    tryResolvePendingAnchor();
     if (_resumeDirty && millis() - _lastNavMs > 1500 && (!_section || !_section->isBuilding())) {
       flushResume();
     }
@@ -547,6 +683,7 @@ public:
   int render(DisplayDriver& d) override {
     GxEPDDisplay& gx = static_cast<GxEPDDisplay&>(d);
     if (_ready && _mode == Mode::PICKING) return renderPicker(gx);
+    if (_ready && _mode == Mode::NAV) return renderNavList(gx);
     if (!_ready || !_section) {
       // Tracked raw text: feeds the frame CRC so endFrame() actually pushes.
       // An all-raw frame otherwise computes CRC 0, which equals the
@@ -567,6 +704,9 @@ public:
     std::unique_ptr<Page> page = _section->pageCount > 0 ? _section->loadPage(_section->currentPage) : nullptr;
     if (page) {
       page->render(*_renderer, _spec.fontId, CROSSPOINT_MARGIN, CROSSPOINT_MARGIN);
+      _pageLinks = page->footnotes;  // enter / long-press opens these
+    } else {
+      _pageLinks.clear();
     }
     char footer[64];
     snprintf(footer, sizeof(footer), "%d/%u  ch %d/%d  %dpt%s", _section->currentPage + 1,
@@ -587,6 +727,25 @@ public:
 
 private:
   bool handleInputInner(char c) {
+    if (_ready && _mode == Mode::NAV) {
+      if (c == KEY_CANCEL || c == 'q') {
+        _mode = Mode::READING;
+        return true;
+      }
+      if ((c == KEY_UP || c == 'w') && _navCursor > 0) {
+        _navCursor--;
+        return true;
+      }
+      if ((c == KEY_DOWN || c == 's') && _navCursor + 1 < (int)_navItems.size()) {
+        _navCursor++;
+        return true;
+      }
+      if (c == KEY_ENTER || c == KEY_SELECT || c == KEY_RIGHT) {
+        if (_navCursor < (int)_navItems.size()) followNavItem(_navItems[_navCursor]);
+        return true;
+      }
+      return false;
+    }
     if (_ready && _mode == Mode::PICKING) {
       if (c == KEY_CANCEL || c == 'q') {
         if (_exitCb) _exitCb();
@@ -645,7 +804,25 @@ private:
       return true;
     }
     if (!_ready || !_section) return false;
+    if (c == KEY_ENTER || c == KEY_SELECT) {
+      openLinksList();  // no-op when the page has no links
+      return true;
+    }
+    if (c == 't') {
+      openTocList();  // no-op when the book has no parsed TOC
+      return true;
+    }
+    if (c == 'b') {
+      // Jump back to where a followed link/TOC entry left from.
+      if (_posDepth > 0) {
+        _posDepth--;
+        _pendingAnchor.clear();
+        if (openSpine(_posStack[_posDepth].spine, _posStack[_posDepth].page)) markNav();
+      }
+      return true;
+    }
     if (c == KEY_RIGHT || c == KEY_DOWN || c == KEY_NEXT || c == 'n' || c == 'd' || c == 's' || c == ' ') {
+      _pendingAnchor.clear();  // manual navigation overrides an in-flight jump
       if (_section->currentPage + 1 < _section->pageCount) {
         _section->currentPage++;
         markNav();
@@ -659,6 +836,7 @@ private:
       return true;
     }
     if (c == KEY_LEFT || c == KEY_UP || c == KEY_PREV || c == 'p' || c == 'a' || c == 'w') {
+      _pendingAnchor.clear();  // manual navigation overrides an in-flight jump
       if (_section->currentPage > 0) {
         _section->currentPage--;
         markNav();

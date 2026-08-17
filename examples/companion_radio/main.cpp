@@ -1804,6 +1804,14 @@ static void lastHeardToggleContact() {
     if (ui_task.isOnSMSScreen()) return 0;
     #endif
 
+#ifdef MECK_CROSSPOINT_READER
+    // Crosspoint reader: long-press opens the current page's link list
+    // (no-op on pages without links); in a list it acts as select.
+    if (ui_task.isOnCrosspointReader()) {
+      return '\r';
+    }
+#endif
+
 
     // Snake screen: long press exits to games menu
     if (ui_task.isOnSnakeScreen()) {
