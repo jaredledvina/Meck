@@ -103,6 +103,25 @@ class CrosspointReaderScreen : public UIScreen {
   int _cursor = 0;
   char _pickerMsg[96] = "";  // last picker error, shown above the footer
 
+  // Overflowing selected titles do one stepped sweep to the end and back
+  // (e-ink can't marquee smoothly; each step is a partial refresh).
+  int _marqueeByte = 0;
+  uint8_t _marqueePhase = 0;  // 0 = scrolling forward, 1 = holding at end, 2 = done
+  void resetMarquee() {
+    _marqueeByte = 0;
+    _marqueePhase = 0;
+  }
+  // Advance `n` UTF-8 codepoints from byte offset `from`.
+  static int advanceCodepoints(const char* s, int from, int n) {
+    int i = from;
+    while (n > 0 && s[i]) {
+      i++;
+      while ((s[i] & 0xC0) == 0x80) i++;
+      n--;
+    }
+    return i;
+  }
+
   static String bookLabel(const String& path) {
     String s = path;
     if (s.startsWith("/books/")) s = s.substring(7);
@@ -373,15 +392,18 @@ class CrosspointReaderScreen : public UIScreen {
   // Book list: engine-rendered rows, '>' cursor, '*' on the last-read book.
   // Always drawn in portrait (the picker predates any book's orientation).
   int renderPicker(GxEPDDisplay& gx) {
-    _renderer->setOrientation(GfxRenderer::LandscapeCounterClockwise);
+    // The list honors the reading orientation ('r' works here) and renders in
+    // the user's selected reading font, so the picker matches the book they
+    // were just in.
+    applySpecGeometry();
+    const int screenW = _renderer->getScreenWidth();
+    const int screenH = _renderer->getScreenHeight();
     _renderer->clearScreen();
-    // The list renders in the user's selected reading font, so the picker
-    // matches the book they were just in.
     const int fontId = _spec.fontId;
     _renderer->drawText(fontId, CROSSPOINT_MARGIN, CROSSPOINT_MARGIN, "Books", true, EpdFontFamily::BOLD);
     const int rowH = _renderer->getLineHeight(fontId) + 4;
     const int listTop = CROSSPOINT_MARGIN + rowH + 2;
-    const int maxRows = (320 - listTop - 34) / rowH;
+    const int maxRows = (screenH - listTop - 34) / rowH;
     const int first = (_cursor >= maxRows) ? _cursor - maxRows + 1 : 0;
     // One resume read per render (not per row): only the record's book gets a
     // '*', so read the record once and match paths in memory.
@@ -396,7 +418,8 @@ class CrosspointReaderScreen : public UIScreen {
       }
     }
     const int cursorIndent = _renderer->getTextWidth(fontId, "> ", EpdFontFamily::BOLD);
-    const int rowMaxWidth = 240 - 2 * CROSSPOINT_MARGIN - cursorIndent;
+    const int rowMaxWidth = screenW - 2 * CROSSPOINT_MARGIN - cursorIndent;
+    int nextMs = 60000;
     for (int i = first; i < pickerRowCount() && i - first < maxRows; i++) {
       const int y = listTop + (i - first) * rowH;
       String label;
@@ -407,21 +430,40 @@ class CrosspointReaderScreen : public UIScreen {
         label = "TXT files (classic reader)";
       }
       const EpdFontFamily::Style style = i == _cursor ? EpdFontFamily::BOLD : EpdFontFamily::REGULAR;
-      // Long titles ellipsize instead of running off the panel edge.
-      const std::string fitted = _renderer->truncatedText(fontId, label.c_str(), rowMaxWidth, style);
+      std::string fitted = _renderer->truncatedText(fontId, label.c_str(), rowMaxWidth, style);
+      if (i == _cursor && fitted != label.c_str()) {
+        // Overflowing selected title: stepped sweep to the end and back so the
+        // whole name can be read, then rest at the ellipsized start.
+        if (_marqueePhase == 0) {
+          const bool tailFits =
+              _renderer->getTextWidth(fontId, label.c_str() + _marqueeByte, style) <= rowMaxWidth;
+          if (tailFits) {
+            fitted = std::string(label.c_str() + _marqueeByte);  // end frame
+            _marqueePhase = 1;
+            nextMs = 1800;  // hold the end a beat, then snap back
+          } else {
+            fitted = _renderer->truncatedText(fontId, label.c_str() + _marqueeByte, rowMaxWidth, style);
+            _marqueeByte = advanceCodepoints(label.c_str(), _marqueeByte, 4);
+            nextMs = 1200;
+          }
+        } else if (_marqueePhase == 1) {
+          // Snap back to the ellipsized start (already in `fitted`) and rest.
+          _marqueeByte = 0;
+          _marqueePhase = 2;
+        }
+        // phase 2: resting at the ellipsized start
+      }
       if (i == _cursor) _renderer->drawText(fontId, CROSSPOINT_MARGIN, y, ">", true, EpdFontFamily::BOLD);
       _renderer->drawText(fontId, CROSSPOINT_MARGIN + cursorIndent, y, fitted.c_str(), true, style);
     }
     if (_pickerMsg[0]) {
-      _renderer->drawText(6, CROSSPOINT_MARGIN, 320 - 2 * (_renderer->getLineHeight(6) + 1), _pickerMsg, true);
+      _renderer->drawText(6, CROSSPOINT_MARGIN, screenH - 2 * (_renderer->getLineHeight(6) + 1), _pickerMsg, true);
     }
     char footer[64];
     snprintf(footer, sizeof(footer), "%d/%d  w/s=move  enter=open  q=exit", _cursor + 1, pickerRowCount());
-    _renderer->drawText(6, CROSSPOINT_MARGIN, 320 - _renderer->getLineHeight(6) - 1, footer, true);
+    _renderer->drawText(6, CROSSPOINT_MARGIN, screenH - _renderer->getLineHeight(6) - 1, footer, true);
     blit(gx);  // content-tracked: pushes whenever the list pixels change
-    // Restore the reading orientation for when a book opens.
-    applySpecGeometry();
-    return 60000;
+    return nextMs;
   }
 
   void blit(GxEPDDisplay& gx) {
@@ -484,6 +526,7 @@ public:
     } else {
       _mode = Mode::PICKING;
       _cursor = 0;
+      resetMarquee();
     }
   }
 
@@ -552,11 +595,29 @@ private:
       if ((c == KEY_UP || c == 'w') && _cursor > 0) {
         _cursor--;
         _pickerMsg[0] = '\0';
+        resetMarquee();
         return true;
       }
       if ((c == KEY_DOWN || c == 's') && _cursor + 1 < pickerRowCount()) {
         _cursor++;
         _pickerMsg[0] = '\0';
+        resetMarquee();
+        return true;
+      }
+      if (c == 'f') {
+        // Font size applies to the list immediately and carries into books.
+        _fontIdx = (_fontIdx + 1) % CROSSPOINT_FONT_SIZE_COUNT;
+        applySpecGeometry();
+        resetMarquee();
+        markNav();
+        return true;
+      }
+      if (c == 'r') {
+        // Orientation applies to the list immediately and carries into books.
+        _orient = (_orient + 1) % 3;
+        applySpecGeometry();
+        resetMarquee();
+        markNav();
         return true;
       }
       if (c == KEY_ENTER || c == KEY_SELECT || c == KEY_RIGHT) {
@@ -577,6 +638,7 @@ private:
       // With more than one list entry on the card, 'q' backs out to the list.
       if (_ready && pickerRowCount() > 1) {
         _mode = Mode::PICKING;
+        resetMarquee();
         return true;
       }
       if (_exitCb) _exitCb();

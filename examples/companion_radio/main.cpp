@@ -1669,9 +1669,20 @@ static void lastHeardToggleContact() {
     // landscape the reading axis is the panel's physical y-axis.
     if (ui_task.isOnCrosspointReader()) {
       if (ui_task.crosspointReaderPicking()) {
-        // Vertical swipe scrolls the book list (content follows the finger).
-        if (!horizontal) return (dy < 0) ? 's' : 'w';
-        return 0;
+        // Swipe along the list's logical vertical axis scrolls it (content
+        // follows the finger). In landscape the logical vertical axis lies on
+        // the panel's physical X (orientation 1: logical-up = physical-right).
+        switch (ui_task.crosspointReaderOrientation()) {
+          case 1:
+            if (horizontal) return (dx > 0) ? 's' : 'w';
+            return 0;
+          case 2:
+            if (horizontal) return (dx < 0) ? 's' : 'w';
+            return 0;
+          default:
+            if (!horizontal) return (dy < 0) ? 's' : 'w';
+            return 0;
+        }
       }
       // Swipe toward the logical left = next page. Orientation 1: logical-left
       // = physical bottom (dy > 0); orientation 2 is the 180-degree flip.
