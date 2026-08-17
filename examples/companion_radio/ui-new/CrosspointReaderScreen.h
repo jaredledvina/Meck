@@ -39,6 +39,7 @@
 #include <HalStorage.h>
 // NOTE: never include the vendored <Logging.h> here -- it #defines Serial to a
 // deprecation shim, which must not leak into Meck application code.
+#include "CrosspointBookmarks.h"
 #include <SD.h>
 #include <Epub/blocks/ImageBlock.h>
 #include <builtinFonts/notoserif_6_regular.h>
@@ -110,12 +111,117 @@ class CrosspointReaderScreen : public UIScreen {
   int _navCursor = 0;
   const char* _navTitle = "";
   // What the NAV list currently shows, so Enter dispatches correctly.
-  enum class NavKind { LINKS, TOC, MENU, FONT, ORIENT };
+  enum class NavKind { LINKS, TOC, MENU, FONT, ORIENT, BOOKMARKS };
   NavKind _navKind = NavKind::LINKS;
   // Reader-menu actions (upstream EpubReaderMenuActivity's entry set, reduced
   // to what this port implements).
-  enum MenuAction { MA_CHAPTERS, MA_FOOTNOTES, MA_TEXT, MA_ORIENT, MA_CACHE, MA_HOME };
+  enum MenuAction { MA_CHAPTERS, MA_FOOTNOTES, MA_BOOKMARKS, MA_TOGGLE_BOOKMARK, MA_TEXT, MA_ORIENT, MA_CACHE, MA_HOME };
   std::vector<int> _navActions;
+
+  // Bookmarks (upstream-compatible JSON sidecars; see CrosspointBookmarks.h).
+  std::vector<BookmarkEntry> _bookmarks;
+  bool _curPageBookmarked = false;
+  // Bookmark jump in flight: a visible-text offset resolved once layout knows it.
+  int64_t _pendingOffset = -1;
+
+  // Does `b` name the reader's current page? Exact when both sides carry a
+  // visible-text offset; page-number fallback otherwise.
+  bool bookmarkMatchesCurrent(const BookmarkEntry& b) const {
+    if (!_section || b.computedSpineIndex != _spine) return false;
+    if (b.hasVisibleTextOffset) {
+      const auto off = _section->getVisibleTextOffsetForPage((uint16_t)_section->currentPage);
+      return off.has_value() && *off == b.visibleTextOffset;
+    }
+    return b.computedChapterProgress == _section->currentPage;
+  }
+
+  void updateBookmarkFlag() {
+    _curPageBookmarked = false;
+    if (_bookmarks.empty() || !_section) return;
+    for (const auto& b : _bookmarks) {
+      if (bookmarkMatchesCurrent(b)) {
+        _curPageBookmarked = true;
+        return;
+      }
+    }
+  }
+
+  // Mirrors upstream EpubReaderActivity::toggleBookmark, minus the sync xpath.
+  void toggleBookmark() {
+    if (!_epub || !_section) return;
+    const size_t before = _bookmarks.size();
+    _bookmarks.erase(
+        std::remove_if(_bookmarks.begin(), _bookmarks.end(), [&](const BookmarkEntry& b) { return bookmarkMatchesCurrent(b); }),
+        _bookmarks.end());
+    if (_bookmarks.size() == before) {
+      BookmarkEntry entry;
+      const int pageCount = _section->estimatedTotalPages();
+      const float frac = pageCount > 0 ? (float)_section->currentPage / (float)pageCount : 0.0f;
+      entry.percentage = _epub->calculateProgress(_spine, frac);  // 0.0-1.0
+      entry.summary = BookmarkUtil::sanitizeBookmarkSummary(_section->getTextFromSectionFile());
+      entry.computedSpineIndex = (uint16_t)_spine;
+      entry.computedChapterPageCount = (uint16_t)pageCount;
+      entry.computedChapterProgress = (uint16_t)_section->currentPage;
+      const auto off = _section->getVisibleTextOffsetForPage((uint16_t)_section->currentPage);
+      if (off.has_value()) {
+        entry.visibleTextOffset = *off;
+        entry.hasVisibleTextOffset = true;
+      }
+      _bookmarks.insert(_bookmarks.begin(), entry);
+      _curPageBookmarked = true;
+    } else {
+      _curPageBookmarked = false;
+    }
+    BookmarkFile::save(std::string(_epub->getPath()), _bookmarks);
+  }
+
+  void openBookmarksList() {
+    if (_bookmarks.empty()) return;
+    _navItems.clear();
+    _navActions.clear();
+    for (size_t i = 0; i < _bookmarks.size(); i++) {
+      char label[96];
+      snprintf(label, sizeof(label), "%d%%  %s", (int)(_bookmarks[i].percentage * 100.0f + 0.5f),
+               _bookmarks[i].summary.c_str());
+      NavItem item;
+      item.label = label;
+      item.spineIdx = -1;
+      _navItems.push_back(item);
+      _navActions.push_back((int)i);
+    }
+    _navTitle = "Bookmarks";
+    _navKind = NavKind::BOOKMARKS;
+    _navCursor = 0;
+    _mode = Mode::NAV;
+  }
+
+  void jumpToBookmark(const BookmarkEntry& b) {
+    pushPosition();
+    _pendingAnchor.clear();
+    _pendingOffset = -1;
+    if (openSpine(b.computedSpineIndex, b.hasVisibleTextOffset ? 0 : b.computedChapterProgress)) {
+      if (b.hasVisibleTextOffset) {
+        _pendingOffset = b.visibleTextOffset;
+        tryResolvePendingOffset();
+      }
+      markNav();
+    }
+    _mode = Mode::READING;
+  }
+
+  // Resolve a pending visible-text-offset jump once layout has reached it.
+  void tryResolvePendingOffset() {
+    if (_pendingOffset < 0 || !_section) return;
+    const uint32_t off = (uint32_t)_pendingOffset;
+    if (_section->isBuilding() && !_section->buildReachedVisibleTextOffset(off)) return;
+    if (auto pg = _section->getPageForVisibleTextOffset(off, true)) {
+      _section->currentPage = *pg;
+      _pendingOffset = -1;
+      markNav();
+    } else if (!_section->isBuilding()) {
+      _pendingOffset = -1;  // fully laid out and still unknown: give up
+    }
+  }
   // Links present on the currently rendered page (captured during render).
   std::vector<FootnoteEntry> _pageLinks;
   // Anchor jump in flight: resolved as soon as the section's layout knows it.
@@ -372,6 +478,7 @@ class CrosspointReaderScreen : public UIScreen {
       _epub.reset();
       return false;
     }
+    BookmarkFile::load(std::string(path.c_str()), _bookmarks);
     // Images are lazily pulled from the zip on first visit to their page;
     // without this extractor callback every image renders as an empty
     // placeholder frame (mirrors EpubReaderActivity.cpp:186-189).
@@ -529,6 +636,8 @@ class CrosspointReaderScreen : public UIScreen {
     _navActions.clear();
     if (_epub && _epub->getTocItemsCount() > 0) addMenuEntry("Select Chapter", MA_CHAPTERS);
     if (!_pageLinks.empty()) addMenuEntry("Footnotes", MA_FOOTNOTES);
+    if (!_bookmarks.empty()) addMenuEntry("Bookmarks", MA_BOOKMARKS);
+    addMenuEntry(_curPageBookmarked ? "Remove Bookmark" : "Toggle Bookmark", MA_TOGGLE_BOOKMARK);
     addMenuEntry("Text Settings", MA_TEXT);
     addMenuEntry("Orientation", MA_ORIENT);
     addMenuEntry("Go Home", MA_HOME);
@@ -586,6 +695,13 @@ class CrosspointReaderScreen : public UIScreen {
         break;
       case MA_FOOTNOTES:
         openLinksList();
+        break;
+      case MA_BOOKMARKS:
+        openBookmarksList();
+        break;
+      case MA_TOGGLE_BOOKMARK:
+        toggleBookmark();
+        _mode = Mode::READING;
         break;
       case MA_TEXT:
         openFontList();
@@ -797,6 +913,7 @@ public:
       _section->buildSomeMore(2);
     }
     tryResolvePendingAnchor();
+    tryResolvePendingOffset();
     if (_resumeDirty && millis() - _lastNavMs > 1500 && (!_section || !_section->isBuilding())) {
       flushResume();
     }
@@ -830,9 +947,10 @@ public:
     } else {
       _pageLinks.clear();
     }
+    updateBookmarkFlag();
     char footer[64];
-    snprintf(footer, sizeof(footer), "%d/%u  ch %d/%d  %dpt%s", _section->currentPage + 1,
-             (unsigned)_section->estimatedTotalPages(), _spine + 1,
+    snprintf(footer, sizeof(footer), "%s%d/%u  ch %d/%d  %dpt%s", _curPageBookmarked ? "# " : "",
+             _section->currentPage + 1, (unsigned)_section->estimatedTotalPages(), _spine + 1,
              _epub ? _epub->getSpineItemsCount() : 0, CROSSPOINT_FONT_SIZES[_fontIdx],
              _section->isBuilding() ? " ..." : "");
     // Footer via the engine (orientation-aware; 6pt line fits the reserved
@@ -877,6 +995,11 @@ private:
             break;
           case NavKind::MENU:
             performMenuAction(_navActions[_navCursor]);
+            break;
+          case NavKind::BOOKMARKS:
+            if (_navActions[_navCursor] < (int)_bookmarks.size()) {
+              jumpToBookmark(_bookmarks[_navActions[_navCursor]]);
+            }
             break;
           case NavKind::FONT: {
             const int size = _navActions[_navCursor];
