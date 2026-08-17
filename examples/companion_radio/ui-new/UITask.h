@@ -200,7 +200,7 @@ public:
 #ifdef MECK_CROSSPOINT_READER
   void gotoCrosspointReader();  // Crosspoint engine reader
   bool crosspointReaderWantsLegacyTxt() const;  // txt-only card detected on enter
-  bool crosspointReaderLandscape() const;  // sideways-reading state, for touch mapping
+  int crosspointReaderOrientation() const;  // 0 portrait, 1 landscape, 2 flipped (touch mapping)
   bool crosspointReaderPicking() const;    // book-picker state, for touch mapping
 #endif
   void gotoNotesScreen();    // Navigate to notes editor

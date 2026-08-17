@@ -87,7 +87,9 @@ class CrosspointReaderScreen : public UIScreen {
   ReaderRenderSpec _spec;
   int _spine = 0;
   int _fontIdx = 0;
-  bool _landscape = false;
+  // 0 = portrait, 1 = landscape (logical-right at the panel's physical top),
+  // 2 = landscape flipped 180 degrees. 'r' cycles through all three.
+  uint8_t _orient = 0;
   bool _ready = false;
   bool _wantsLegacyTxt = false;
   char _status[96] = "not initialized";
@@ -166,10 +168,11 @@ class CrosspointReaderScreen : public UIScreen {
     r.magic = CROSSPOINT_RESUME_MAGIC;
     r.version = 1;
     r.fontIdx = (uint8_t)_fontIdx;
-    r.landscape = _landscape ? 1 : 0;
+    r.landscape = _orient;  // 0/1/2 orientation mode
     r.spine = _spine;
     r.page = _section ? _section->currentPage : 0;
     strncpy(r.bookPath, _epub->getPath().c_str(), sizeof(r.bookPath) - 1);
+    _cachedResumeChecked = false;  // picker's cached copy is now stale
     // Write-then-rename so a brown-out mid-write can't truncate the only copy.
     // FATFS rename fails when the destination exists, so the old record is
     // removed first; loadResume() falls back to the tmp file to cover a power
@@ -233,13 +236,30 @@ class CrosspointReaderScreen : public UIScreen {
     return loadResumeRecord(r) && resumeMatches(r, bookPath);
   }
 
+  // Cached copy for the picker: reading the record from SD on every list
+  // render adds visible latency to cursor movement.
+  CrosspointResume _cachedResume = {};
+  bool _cachedResumeValid = false;
+  bool _cachedResumeChecked = false;
+  bool cachedResumeRecord(CrosspointResume& r) {
+    if (!_cachedResumeChecked) {
+      _cachedResumeValid = loadResumeRecord(_cachedResume);
+      _cachedResumeChecked = true;
+    }
+    if (_cachedResumeValid) r = _cachedResume;
+    return _cachedResumeValid;
+  }
+
   // Orientation + viewport in one place. On the native-portrait GDEQ031T10,
-  // the engine's LandscapeCounterClockwise is the identity (logical 240x320)
-  // and Portrait applies a 90-degree rotation (logical 320x240) -- the enum
-  // names assume the native-landscape Xteink panels. The blit is unaffected:
-  // the engine framebuffer stays in physical panel space either way.
+  // the engine's LandscapeCounterClockwise is the identity (logical 240x320);
+  // Portrait applies a 90-degree rotation (logical 320x240) and
+  // PortraitInverted its 180-degree flip -- the enum names assume the
+  // native-landscape Xteink panels. The blit is unaffected: the engine
+  // framebuffer stays in physical panel space either way.
   void applySpecGeometry() {
-    _renderer->setOrientation(_landscape ? GfxRenderer::Portrait : GfxRenderer::LandscapeCounterClockwise);
+    _renderer->setOrientation(_orient == 0   ? GfxRenderer::LandscapeCounterClockwise
+                              : _orient == 1 ? GfxRenderer::Portrait
+                                             : GfxRenderer::PortraitInverted);
     _spec.fontId = CROSSPOINT_FONT_SIZES[_fontIdx];
     const int footerH = _renderer->getLineHeight(6) + 2;
     _spec.viewportWidth = _renderer->getScreenWidth() - 2 * CROSSPOINT_MARGIN;
@@ -315,7 +335,7 @@ class CrosspointReaderScreen : public UIScreen {
     CrosspointResume r;
     if (loadResume(path.c_str(), r)) {
       _fontIdx = r.fontIdx < CROSSPOINT_FONT_SIZE_COUNT ? r.fontIdx : 0;
-      _landscape = r.landscape != 0;
+      _orient = r.landscape <= 2 ? r.landscape : 0;
       applySpecGeometry();
       if (openSpine(r.spine, r.page)) {
         _mode = Mode::READING;
@@ -364,7 +384,7 @@ class CrosspointReaderScreen : public UIScreen {
     // '*', so read the record once and match paths in memory.
     CrosspointResume r;
     int lastReadIdx = -1;
-    if (loadResumeRecord(r)) {
+    if (cachedResumeRecord(r)) {
       for (int i = 0; i < (int)_books.size(); i++) {
         if (resumeMatches(r, _books[i].c_str())) {
           lastReadIdx = i;
@@ -388,8 +408,8 @@ class CrosspointReaderScreen : public UIScreen {
     if (_pickerMsg[0]) {
       _renderer->drawText(6, CROSSPOINT_MARGIN, 320 - 2 * (_renderer->getLineHeight(6) + 1), _pickerMsg, true);
     }
-    char footer[48];
-    snprintf(footer, sizeof(footer), "%d/%d  enter=open q=exit", _cursor + 1, (int)_books.size());
+    char footer[64];
+    snprintf(footer, sizeof(footer), "%d/%d  w/s=move  enter=open  q=exit", _cursor + 1, pickerRowCount());
     _renderer->drawText(6, CROSSPOINT_MARGIN, 320 - _renderer->getLineHeight(6) - 1, footer, true);
     blit(gx);  // content-tracked: pushes whenever the list pixels change
     // Restore the reading orientation for when a book opens.
@@ -414,7 +434,7 @@ public:
   CrosspointReaderScreen(std::function<void()> exitCb, std::function<void()> legacyTxtCb)
       : _exitCb(std::move(exitCb)), _legacyTxtCb(std::move(legacyTxtCb)) {}
 
-  bool isLandscape() const { return _landscape; }
+  int orientationMode() const { return _orient; }  // 0 portrait, 1 landscape, 2 flipped
   bool isPicking() const { return _ready && _mode == Mode::PICKING; }
   // Set when enter() finds only .txt books: the caller should route to the
   // classic TXT pager instead of showing this screen.
@@ -554,7 +574,7 @@ private:
       return true;
     }
     if (!_ready || !_section) return false;
-    if (c == KEY_RIGHT || c == KEY_NEXT || c == 'n' || c == ' ') {
+    if (c == KEY_RIGHT || c == KEY_DOWN || c == KEY_NEXT || c == 'n' || c == 'd' || c == 's' || c == ' ') {
       if (_section->currentPage + 1 < _section->pageCount) {
         _section->currentPage++;
         markNav();
@@ -567,7 +587,7 @@ private:
       }
       return true;
     }
-    if (c == KEY_LEFT || c == KEY_PREV || c == 'p') {
+    if (c == KEY_LEFT || c == KEY_UP || c == KEY_PREV || c == 'p' || c == 'a' || c == 'w') {
       if (_section->currentPage > 0) {
         _section->currentPage--;
         markNav();
@@ -577,9 +597,11 @@ private:
       return true;
     }
     if (c == 'r') {
-      // Toggle sideways (landscape) reading. Viewport swap changes the spec,
-      // which invalidates the section cache and relayouts naturally.
-      _landscape = !_landscape;
+      // Cycle reading orientation: portrait -> landscape -> landscape flipped.
+      // The viewport swap changes the spec, which invalidates the section
+      // cache and relayouts naturally (portrait <-> landscape only; the two
+      // landscape directions share a layout).
+      _orient = (_orient + 1) % 3;
       applySpecGeometry();
       openSpine(_spine, 0);
       markNav();

@@ -1286,10 +1286,14 @@ static void lastHeardToggleContact() {
       if (ui_task.crosspointReaderPicking()) {
         return '\r';  // tap opens the selected book (swipe moves the cursor)
       }
-      if (ui_task.crosspointReaderLandscape()) {
-        return (y < 107) ? 'p' : 'n';
+      // Tap the leading third of the reading direction = previous page.
+      // Orientation 1 (engine Portrait, 90 degrees): logical-left = physical
+      // bottom (verified on device); orientation 2 is its 180-degree flip.
+      switch (ui_task.crosspointReaderOrientation()) {
+        case 1: return (y > 213) ? 'p' : 'n';
+        case 2: return (y < 107) ? 'p' : 'n';
+        default: return (x < 80) ? 'p' : 'n';
       }
-      return (x < 80) ? 'p' : 'n';
     }
 #endif
 
@@ -1669,12 +1673,19 @@ static void lastHeardToggleContact() {
         if (!horizontal) return (dy < 0) ? 's' : 'w';
         return 0;
       }
-      if (ui_task.crosspointReaderLandscape()) {
-        if (!horizontal) return (dy < 0) ? 'n' : 'p';
-        return 0;
+      // Swipe toward the logical left = next page. Orientation 1: logical-left
+      // = physical bottom (dy > 0); orientation 2 is the 180-degree flip.
+      switch (ui_task.crosspointReaderOrientation()) {
+        case 1:
+          if (!horizontal) return (dy > 0) ? 'n' : 'p';
+          return 0;
+        case 2:
+          if (!horizontal) return (dy < 0) ? 'n' : 'p';
+          return 0;
+        default:
+          if (horizontal) return (dx < 0) ? 'n' : 'p';
+          return 0;
       }
-      if (horizontal) return (dx < 0) ? 'n' : 'p';
-      return 0;
     }
 #endif
 
@@ -4735,6 +4746,7 @@ void handleKeyboardInput() {
   // is the current screen; it consumes navigation keys and exits itself on
   // q/Esc via its exit callback.
   if (ui_task.isOnCrosspointReader()) {
+    cpuPower.setBoost();  // page layout/blit runs much faster at 240MHz
     ui_task.injectKey(key);
     return;
   }

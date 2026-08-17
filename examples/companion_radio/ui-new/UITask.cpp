@@ -3149,8 +3149,8 @@ bool UITask::crosspointReaderWantsLegacyTxt() const {
   return crosspoint_reader && ((CrosspointReaderScreen*)crosspoint_reader)->wantsLegacyTxt();
 }
 
-bool UITask::crosspointReaderLandscape() const {
-  return crosspoint_reader && ((CrosspointReaderScreen*)crosspoint_reader)->isLandscape();
+int UITask::crosspointReaderOrientation() const {
+  return crosspoint_reader ? ((CrosspointReaderScreen*)crosspoint_reader)->orientationMode() : 0;
 }
 
 bool UITask::crosspointReaderPicking() const {
