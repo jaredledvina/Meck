@@ -1266,6 +1266,33 @@ static void lastHeardToggleContact() {
   #endif
 
   // Map a single tap based on current screen context
+#ifdef MECK_CROSSPOINT_READER
+  // Upstream Xteink reader tap zones, shared by tap and long-press (the
+  // upstream default treats a held zone press as a normal page turn): outer
+  // thirds of the reading direction turn pages (leading = previous), the
+  // center third (both axes) opens the reader menu. Orientation 1 (engine
+  // Portrait, 90 degrees): logical-left = physical bottom (verified on
+  // device); orientation 2 is its flip.
+  static char crosspointReaderZoneKey(int16_t x, int16_t y) {
+    int16_t lx, ly, lw, lh;
+    switch (ui_task.crosspointReaderOrientation()) {
+      case 1:
+        lx = 319 - y; ly = 239 - x; lw = 320; lh = 240;
+        break;
+      case 2:
+        lx = y; ly = x; lw = 320; lh = 240;
+        break;
+      default:
+        lx = x; ly = y; lw = 240; lh = 320;
+        break;
+    }
+    if (lx < lw / 3) return 'p';
+    if (lx >= lw - lw / 3) return 'n';
+    if (ly >= lh / 3 && ly < lh - lh / 3) return '\r';  // center: reader menu
+    return 0;
+  }
+#endif
+
   static char mapTouchTap(int16_t x, int16_t y) {
     // Convert physical screen coords to virtual (128×128)
     int vx, vy;
@@ -1276,6 +1303,19 @@ static void lastHeardToggleContact() {
       ui_task.dismissBootHint();
       return 0;
     }
+
+#ifdef MECK_CROSSPOINT_READER
+    // Crosspoint reader: full-screen page view. Tap the leading third of
+    // the reading direction = previous page, anywhere else = next page. In
+    // landscape (engine Portrait rotation) the reading x-axis runs along the
+    // panel's physical y-axis.
+    if (ui_task.isOnCrosspointReader()) {
+      if (ui_task.crosspointReaderPicking()) {
+        return '\r';  // tap opens the selected book (swipe moves the cursor)
+      }
+      return crosspointReaderZoneKey(x, y);
+    }
+#endif
 
     // --- Status bar tap (top ~18 virtual units) → go home from any non-home screen ---
     // Exception: text reader reading mode uses full screen for content (no header)
@@ -1644,6 +1684,46 @@ static void lastHeardToggleContact() {
   static char mapTouchSwipe(int16_t dx, int16_t dy) {
     bool horizontal = abs(dx) > abs(dy);
 
+#ifdef MECK_CROSSPOINT_READER
+    // Crosspoint reader: swipe against reading direction = next page. In
+    // landscape the reading axis is the panel's physical y-axis.
+    if (ui_task.isOnCrosspointReader()) {
+      if (ui_task.crosspointReaderPicking()) {
+        // Swipe along the list's logical vertical axis scrolls it (content
+        // follows the finger); a swipe across it backs out one level, so
+        // touch-only use never dead-ends inside a list. In landscape the
+        // logical vertical axis lies on the panel's physical X (orientation
+        // 1: logical-up = physical-right).
+        switch (ui_task.crosspointReaderOrientation()) {
+          case 1:
+            if (horizontal) return (dx > 0) ? 's' : 'w';
+            return 'q';
+          case 2:
+            if (horizontal) return (dx < 0) ? 's' : 'w';
+            return 'q';
+          default:
+            if (!horizontal) return (dy < 0) ? 's' : 'w';
+            return 'q';
+        }
+      }
+      // Swipe toward the logical left = next page; a downward swipe (along the
+      // logical vertical) opens the reader menu, echoing upstream's top-edge
+      // down-swipe menu gesture. Orientation 1: logical-left = physical bottom
+      // (dy > 0), logical-down = physical left; orientation 2 is the flip.
+      switch (ui_task.crosspointReaderOrientation()) {
+        case 1:
+          if (!horizontal) return (dy > 0) ? 'n' : 'p';
+          return (dx < 0) ? '\r' : 0;
+        case 2:
+          if (!horizontal) return (dy < 0) ? 'n' : 'p';
+          return (dx > 0) ? '\r' : 0;
+        default:
+          if (horizontal) return (dx < 0) ? 'n' : 'p';
+          return (dy > 0) ? '\r' : 0;
+      }
+    }
+#endif
+
     // SMS screen: dedicated touch handler covers all interaction
     #ifdef HAS_4G_MODEM
     if (ui_task.isOnSMSScreen()) return 0;
@@ -1747,6 +1827,17 @@ static void lastHeardToggleContact() {
     #ifdef HAS_4G_MODEM
     if (ui_task.isOnSMSScreen()) return 0;
     #endif
+
+#ifdef MECK_CROSSPOINT_READER
+    // Crosspoint reader: a held press behaves like a tap in the same zone
+    // (upstream's default long-press behavior); in a list it acts as select.
+    if (ui_task.isOnCrosspointReader()) {
+      if (ui_task.crosspointReaderPicking()) {
+        return '\r';
+      }
+      return crosspointReaderZoneKey(x, y);
+    }
+#endif
 
 
     // Snake screen: long press exits to games menu
@@ -2234,7 +2325,9 @@ void setup() {
         delay(250);
         MESH_DEBUG_PRINTLN("setup() - SD card retry %d/3", attempt + 1);
       }
-      mounted = SD.begin(SDCARD_CS, displaySpi, 4000000);
+      // MECK-PORT: max_files raised from the ESP32 default of 5 — the
+      // crosspoint chapter parser holds 6 files open concurrently.
+      mounted = SD.begin(SDCARD_CS, displaySpi, 4000000, "/sd", 10);
     }
 
     if (mounted) {
@@ -4692,6 +4785,18 @@ void handleKeyboardInput() {
     }
   }
   #endif // MECK_AUDIO_VARIANT
+
+#ifdef MECK_CROSSPOINT_READER
+  // *** CROSSPOINT READER MODE ***
+  // Bypass the global letter shortcuts (c=contacts etc.) while the crosspoint reader
+  // is the current screen; it consumes navigation keys and exits itself on
+  // q/Esc via its exit callback.
+  if (ui_task.isOnCrosspointReader()) {
+    cpuPower.setBoost();  // page layout/blit runs much faster at 240MHz
+    ui_task.injectKey(key);
+    return;
+  }
+#endif
 
   // *** TEXT READER MODE ***
   if (readerMode) {

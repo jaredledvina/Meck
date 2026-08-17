@@ -469,6 +469,23 @@ void GxEPDDisplay::drawXbmRaw(int16_t x, int16_t y, const uint8_t* bits, int w, 
   }
 }
 
+void GxEPDDisplay::drawFrameRawTracked(const uint8_t* bits, bool invertInk) {
+  const int w = display.width();
+  const int h = display.height();
+  const uint16_t widthInBytes = (w + 7) / 8;
+  display_crc.update<uint8_t>(bits, widthInBytes * h);
+  display_crc.update<uint8_t>(invertInk ? 1 : 0);
+  const uint16_t setColor = invertInk ? GxEPD_BLACK : GxEPD_WHITE;
+  const uint16_t clearColor = invertInk ? GxEPD_WHITE : GxEPD_BLACK;
+  for (int by = 0; by < h; by++) {
+    const uint8_t* row = bits + by * widthInBytes;
+    for (int bx = 0; bx < w; bx++) {
+      const bool set = row[bx >> 3] & (0x80 >> (bx & 7));
+      display.drawPixel(bx, by, set ? setColor : clearColor);
+    }
+  }
+}
+
 void GxEPDDisplay::drawTextRawTracked(int16_t x, int16_t y, const char* text, uint16_t color) {
   display_crc.update<int16_t>(x);
   display_crc.update<int16_t>(y);
@@ -611,13 +628,14 @@ uint16_t GxEPDDisplay::getTextWidth(const char* str) {
 
 void GxEPDDisplay::endFrame() {
   uint32_t crc = display_crc.finalize();
-  if (crc != last_display_crc_value) {
+  if (_force_display_push || crc != last_display_crc_value) {
 #ifdef EINK_FULL_REFRESH_ONLY
     display.display(false);  // Full refresh (SSD1681 doesn't support partial)
 #else
     display.display(true);   // Partial refresh
 #endif
     last_display_crc_value = crc;
+    _force_display_push = false;
   }
 }
 
